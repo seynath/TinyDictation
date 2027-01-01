@@ -1,0 +1,233 @@
+//! Insert text into the focused app: clipboard paste (with save/restore),
+//! falling back to Unicode SendInput typing. Never into password fields.
+
+#[cfg(windows)]
+pub fn foreground_exe() -> String {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return String::new();
+        }
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok {
+            return String::new();
+        }
+        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        path.rsplit('\\').next().unwrap_or("").to_lowercase()
+    }
+}
+
+#[cfg(not(windows))]
+pub fn foreground_exe() -> String {
+    String::new()
+}
+
+/// Best-effort password-field detection: focused control is an Edit with
+/// ES_PASSWORD style. (UIA IsPassword would be stronger; see MAGIC.md.)
+#[cfg(windows)]
+pub fn focus_is_password() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowThreadProcessId,
+        GUITHREADINFO, GWL_STYLE,
+    };
+    const ES_PASSWORD: i32 = 0x0020;
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let tid = GetWindowThreadProcessId(hwnd, None);
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut info).is_err() || info.hwndFocus.0.is_null() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(info.hwndFocus, &mut class);
+        let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+        if class.eq_ignore_ascii_case("Edit") {
+            let style = GetWindowLongW(info.hwndFocus, GWL_STYLE);
+            return style & ES_PASSWORD != 0;
+        }
+        false
+    }
+}
+
+#[cfg(not(windows))]
+pub fn focus_is_password() -> bool {
+    false
+}
+
+#[cfg(windows)]
+mod win {
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_V,
+    };
+
+    const CF_UNICODETEXT: u32 = 13;
+
+    pub fn get_clipboard_text() -> Option<String> {
+        unsafe {
+            OpenClipboard(None).ok()?;
+            let result = (|| {
+                let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+                let ptr = GlobalLock(HGLOBAL(handle.0)) as *const u16;
+                if ptr.is_null() {
+                    return None;
+                }
+                let mut len = 0;
+                while *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+                let _ = GlobalUnlock(HGLOBAL(handle.0));
+                Some(text)
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+
+    pub fn set_clipboard_text(text: &str) -> bool {
+        unsafe {
+            let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+            let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) else {
+                return false;
+            };
+            let ptr = GlobalLock(mem) as *mut u16;
+            if ptr.is_null() {
+                let _ = GlobalFree(mem);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            let _ = GlobalUnlock(mem);
+            if OpenClipboard(None).is_err() {
+                let _ = GlobalFree(mem);
+                return false;
+            }
+            let _ = EmptyClipboard();
+            let ok = SetClipboardData(CF_UNICODETEXT, HANDLE(mem.0)).is_ok();
+            let _ = CloseClipboard();
+            if !ok {
+                let _ = GlobalFree(mem);
+            }
+            ok
+        }
+    }
+
+    fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    pub fn send_ctrl_v() {
+        let inputs = [
+            key(VK_CONTROL, false),
+            key(VK_V, false),
+            key(VK_V, true),
+            key(VK_CONTROL, true),
+        ];
+        unsafe {
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    pub fn type_unicode(text: &str) {
+        let mut inputs = Vec::new();
+        for unit in text.encode_utf16() {
+            for up in [false, true] {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: VIRTUAL_KEY(0),
+                            wScan: unit,
+                            dwFlags: if up {
+                                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                            } else {
+                                KEYEVENTF_UNICODE
+                            },
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+        }
+        // Chunk to avoid overwhelming the target app.
+        for chunk in inputs.chunks(200) {
+            unsafe {
+                SendInput(chunk, std::mem::size_of::<INPUT>() as i32);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+}
+
+/// Insert `text` into the focused control. Returns how it was inserted.
+pub fn insert_text(text: &str, method: &str) -> Result<&'static str, String> {
+    if text.is_empty() {
+        return Ok("empty");
+    }
+    if focus_is_password() {
+        return Err("focused field looks like a password field; not inserting".into());
+    }
+    #[cfg(windows)]
+    {
+        if method != "type" {
+            let saved = win::get_clipboard_text();
+            if win::set_clipboard_text(text) {
+                win::send_ctrl_v();
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                // Restore previous clipboard text (non-text formats are not
+                // preserved in v0.1; documented in README).
+                if let Some(prev) = saved {
+                    let _ = win::set_clipboard_text(&prev);
+                }
+                return Ok("paste");
+            }
+        }
+        win::type_unicode(text);
+        Ok("type")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = method;
+        Err("insert is Windows-only in v0.1".into())
+    }
+}

@@ -1,0 +1,36 @@
+{
+  "language": "si",
+  "output_mode": "native",
+  "dictionary": {
+    "brows": "browser",
+    "distop": "desktop",
+    "inbeat": "inbuilt",
+    "penly": "friendly",
+    "ටයිනීස්": "TinyASR"
+  },
+  "snippets": {
+    "my email": "hello@example.com",
+    "ස්තූතියි": "බොහොම ස්තූතියි!"
+  },
+  "fillers": [
+    "um",
+    "uh",
+    "er",
+    "අම්",
+    "ඒ කියන්නේ"
+  ],
+  "app_profiles": {
+    "cmd.exe": "exact",
+    "code.exe": "exact",
+    "devenv.exe": "exact",
+    "discord.exe": "casual",
+    "powershell.exe": "exact",
+    "slack.exe": "casual",
+    "telegram.exe": "casual",
+    "whatsapp.exe": "casual",
+    "windowsterminal.exe": "exact"
+  },
+  "app_language": {},
+  "mic_gain": 1.0,
+  "insert_method": "paste"
+}
