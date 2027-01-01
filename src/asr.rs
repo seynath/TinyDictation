@@ -265,20 +265,61 @@ impl TextAccumulator {
     }
 
     /// Freeze the current session's final text as a finished segment.
-    /// If the live committed text is not contained in the final text
-    /// (defensive: it always should be), keep it as its own segment —
-    /// accumulation must never drop words.
+    ///
+    /// ROOT CAUSE of the v0.4.2 duplicate-insert bug: this used to push
+    /// BOTH the live `committed` text and the session's `final_text`
+    /// whenever `final_text` did not contain `committed` *verbatim*.
+    /// At finish, TinyASR/tinypar reformats the whole session
+    /// (paragraph breaks, punctuation), so the verbatim `contains`
+    /// check failed even though the final text was the same words
+    /// plus the last (previously partial) sentence. Result: the long
+    /// committed paragraph appeared twice back-to-back and the final
+    /// sentence once — exactly the reported screenshot, and exactly
+    /// what the single 182-word history entry showed
+    /// (87-word prefix repeated, then 8 new words).
+    ///
+    /// Fix: compare on normalised words (case/punctuation/whitespace
+    /// ignored). The final text is authoritative for its session: if
+    /// it contains the committed words (in order), keep ONLY the
+    /// final text. Only when the two genuinely diverge (final text
+    /// lost most committed words — a defensive never-lose case) are
+    /// both kept, and even then identical consecutive segments are
+    /// dropped by `push_segment`.
     pub fn rotate(&mut self, final_text: String) {
         let t = final_text.trim().to_string();
         let committed = self.committed.trim().to_string();
-        if !committed.is_empty() && !t.contains(&committed) {
-            self.segments.push(committed);
-        }
-        if !t.is_empty() {
-            self.segments.push(t);
+        if t.is_empty() {
+            if !committed.is_empty() {
+                self.push_segment(committed);
+            }
+        } else if committed.is_empty() || words_contained(&committed, &t) {
+            self.push_segment(t);
+        } else if words_contained(&t, &committed) {
+            // Final text is a subset of what was already committed
+            // (formatting pass shrank it): keep the fuller committed.
+            self.push_segment(committed);
+        } else {
+            // Genuinely divergent: never silently drop either side.
+            self.push_segment(committed);
+            self.push_segment(t);
         }
         self.committed.clear();
         self.partial.clear();
+    }
+
+    /// Append a finished segment, dropping an identical (normalised)
+    /// consecutive duplicate — segment/finalize duplication guard.
+    fn push_segment(&mut self, seg: String) {
+        let seg = seg.trim().to_string();
+        if seg.is_empty() {
+            return;
+        }
+        if let Some(last) = self.segments.last() {
+            if normalised_words(last) == normalised_words(&seg) {
+                return;
+            }
+        }
+        self.segments.push(seg);
     }
 
     /// (solid text, dimmed live tail) for stable-prefix pill rendering.
@@ -314,13 +355,62 @@ impl TextAccumulator {
     }
 }
 
+/// Words with case, punctuation and whitespace normalised away, for
+/// duplication checks. Sinhala ZWJ (U+200D) is kept: it is part of
+/// the word, not punctuation.
+pub fn normalised_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_alphanumeric() || *c == '\u{200d}')
+                .flat_map(|c| c.to_lowercase())
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// True when `needle`'s normalised words appear in `haystack` in
+/// order (not necessarily contiguously) and cover at least 80% of
+/// the needle — i.e. haystack is the same dictation, reformatted,
+/// possibly with extra words (the final partial sentence) added.
+/// Short needles (<8 words) require full containment so a common
+/// short phrase cannot swallow a genuinely different segment.
+pub fn words_contained(needle: &str, haystack: &str) -> bool {
+    let n = normalised_words(needle);
+    if n.is_empty() {
+        return true;
+    }
+    let h = normalised_words(haystack);
+    if h.len() < n.len() * 4 / 5 {
+        return false;
+    }
+    // Longest prefix of needle matched as a subsequence of haystack.
+    let mut matched = 0usize;
+    for word in &h {
+        if matched < n.len() && *word == n[matched] {
+            matched += 1;
+        }
+    }
+    if n.len() < 8 {
+        matched == n.len()
+    } else {
+        matched * 5 >= n.len() * 4
+    }
+}
+
 pub fn join_segments(segments: &[String]) -> String {
-    segments
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    let mut out: Vec<&str> = Vec::new();
+    for seg in segments.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        // Identical consecutive segment guard (normalised compare).
+        if let Some(last) = out.last() {
+            if normalised_words(last) == normalised_words(seg) {
+                continue;
+            }
+        }
+        out.push(seg);
+    }
+    out.join("\n\n")
 }
 
 /// Rotate when the session is old enough AND we are at a sentence
@@ -445,6 +535,69 @@ mod tests {
         }
         assert_eq!(acc.word_count(), 1000);
         assert_eq!(acc.finish("").split_whitespace().count(), 1000);
+    }
+
+    #[test]
+    fn rotate_does_not_duplicate_reformatted_final() {
+        // Regression (v0.4.2 duplicate insert): live committed text is
+        // one paragraph; the finish/Replace pass reformats it with a
+        // paragraph break + punctuation change and appends the final
+        // sentence that was still partial. Old verbatim `contains`
+        // failed and BOTH copies were kept (87-word paragraph twice,
+        // final sentence once in the real history entry).
+        let committed: String = (0..87)
+            .map(|i| format!("word{}", i % 13))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut acc = TextAccumulator::new();
+        acc.set_live(&committed, "final partial sentence here");
+        // Reformatted: paragraph break after word 78, capitalisation
+        // and punctuation changed, final sentence appended.
+        let words: Vec<&str> = committed.split_whitespace().collect();
+        let reformatted = format!(
+            "{}.\n\n{} Final sentence appears once.",
+            words[..78].join(" "),
+            words[78..].join(" ")
+        );
+        let out = acc.finish(&reformatted);
+        assert_eq!(out, reformatted);
+        assert_eq!(out.matches("Final sentence appears once.").count(), 1);
+    }
+
+    #[test]
+    fn rotate_keeps_committed_when_final_lost_text() {
+        // Defensive never-lose: final text genuinely missing the
+        // committed words -> both are kept (divergent case).
+        let mut acc = TextAccumulator::new();
+        acc.set_live("alpha bravo charlie delta echo foxtrot golf hotel india juliet", "");
+        let out = acc.finish("completely different words entirely here now please");
+        assert!(out.contains("alpha bravo"), "{out}");
+        assert!(out.contains("completely different"), "{out}");
+    }
+
+    #[test]
+    fn identical_consecutive_segments_dropped() {
+        let mut acc = TextAccumulator::new();
+        acc.rotate("Same segment here.".into());
+        acc.rotate("Same segment here.".into());
+        acc.rotate("same segment here".into());
+        assert_eq!(acc.finish(""), "Same segment here.");
+        assert_eq!(
+            join_segments(&["One.".into(), "One.".into(), "Two.".into()]),
+            "One.\n\nTwo."
+        );
+    }
+
+    #[test]
+    fn words_contained_ignores_formatting() {
+        assert!(words_contained(
+            "hello world this is a test of the system today",
+            "Hello, world!\n\nThis is a test of the system today. Extra tail."
+        ));
+        assert!(!words_contained(
+            "hello world this is a test of the system today",
+            "something else entirely was said instead here"
+        ));
     }
 
     #[test]

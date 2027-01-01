@@ -214,6 +214,30 @@ pub fn chord_conflicts(named: &[(&str, Vec<u32>)]) -> Vec<String> {
     warnings
 }
 
+/// Insert idempotency gate: a dictation session may finish/insert at
+/// most once. Session ids are monotonic; claiming an id that was
+/// already claimed (duplicate Final delivery, double finalize from a
+/// deferred double-tap stop, WM_WORKER re-post, ...) is rejected.
+/// Session 0 means "no session" (legacy/internal) and is never gated.
+#[derive(Default, Clone, Debug)]
+pub struct InsertGate {
+    last_claimed: u64,
+}
+impl InsertGate {
+    pub const fn new() -> Self { Self { last_claimed: 0 } }
+    /// Returns true exactly once per session id (the first claim).
+    pub fn claim(&mut self, session: u64) -> bool {
+        if session == 0 {
+            return true;
+        }
+        if session <= self.last_claimed {
+            return false;
+        }
+        self.last_claimed = session;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +318,18 @@ mod tests {
         assert!(dropped.is_empty());
         assert!(chord_satisfied(&t.vks(), 0, 0, &[]));
         assert!(t.key_up(0x5B));
+    }
+
+    #[test]
+    fn insert_gate_claims_each_session_once() {
+        let mut g = InsertGate::new();
+        assert!(g.claim(1));
+        assert!(!g.claim(1), "duplicate Final for same session dropped");
+        assert!(g.claim(2));
+        assert!(!g.claim(1), "stale session dropped");
+        assert!(!g.claim(2));
+        assert!(g.claim(0), "session 0 is ungated legacy path");
+        assert!(g.claim(3));
     }
 
     #[test]

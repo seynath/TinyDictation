@@ -1,6 +1,6 @@
 # Build the TinyDictation installer with Inno Setup 6.
-# Usage: powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 [-Version 0.4.2] [-Build]
-param([string]$Version = "0.4.2", [switch]$Build)
+# Usage: powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 [-Version 0.4.3] [-Build]
+param([string]$Version = "0.4.3", [switch]$Build)
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 if ($Build) { Push-Location $root; cargo build --release; Pop-Location }

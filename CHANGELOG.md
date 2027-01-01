@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.3 — duplicate-insert hotfix
+
+- **Critical fix:** long dictations could insert the same paragraph
+  twice back-to-back (final sentence once). Root cause: at session
+  finish the paragraph formatter reformats the committed text, so the
+  accumulator's verbatim containment check failed and it kept BOTH
+  the live committed copy and the reformatted final copy. The
+  accumulator now compares normalised words and keeps only the
+  authoritative final text when it contains the committed words.
+- Identical consecutive segments are dropped; a dictation session
+  can now finish/insert at most once (session-id insert gate), so a
+  duplicated Final event can never paste twice.
+- `data/debug.log` now records record start/stop/final/insert with
+  session id and word count (never text content) for diagnosis.
+
 ## 0.4.2 — dashboard polish
 
 - Per-monitor DPI awareness (no more blurry bitmap-stretched UI at

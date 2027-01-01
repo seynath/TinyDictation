@@ -119,6 +119,7 @@ const ID_O_STATUS: usize = 605;
 
 enum Cmd {
     Start {
+        session_id: u64,
         lang: String, // "si" | "en" | "auto"
         gain: f32,
         whisper: bool,
@@ -141,7 +142,7 @@ enum Cmd {
 enum UiEvent {
     Partial { solid: String, tail: String, words: usize },
     Level(f32),
-    Final { raw: String, lang: String, app: String },
+    Final { session_id: u64, raw: String, lang: String, app: String },
     Error(String),
     Ready { lang: String, secs: f64 },
     Detected { lang: String, prob: f32 },
@@ -168,6 +169,9 @@ struct State {
     /// (text, app exe, when) of the last insertion, for undo.
     last_insert: Option<(String, String, Instant)>,
     confirm: bool,
+    /// Current dictation session id (monotonic; insert idempotency).
+    session_id: u64,
+    insert_gate: hook_logic::InsertGate,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -439,6 +443,8 @@ pub fn run(show_dashboard: bool) {
         pill_h: 0,
         last_insert: None,
         confirm: false,
+        session_id: 0,
+        insert_gate: hook_logic::InsertGate::new(),
     });
 
     unsafe {
@@ -748,7 +754,7 @@ fn worker(cmd_rx: Receiver<Cmd>, ui_tx: Sender<UiEvent>, preload: Vec<&'static s
                 }
                 notify_ui();
             }
-            Cmd::Start { lang, gain, whisper, mic_device, app, opts, segment_seconds, vocabulary } => {
+            Cmd::Start { session_id, lang, gain, whisper, mic_device, app, opts, segment_seconds, vocabulary } => {
                 let mic = match audio::start(gain, whisper, &mic_device) {
                     Ok(m) => m,
                     Err(err) => {
@@ -974,7 +980,7 @@ fn worker(cmd_rx: Receiver<Cmd>, ui_tx: Sender<UiEvent>, preload: Vec<&'static s
                 drop(mic);
                 if cancelled {
                     config::clear_draft();
-                    let _ = ui_tx.send(UiEvent::Final { raw: String::new(), lang, app });
+                    let _ = ui_tx.send(UiEvent::Final { session_id, raw: String::new(), lang, app });
                 } else {
                     let final_text = session.take().map(|s| s.finish()).unwrap_or_default();
                     let raw = acc.finish(&final_text);
@@ -986,7 +992,7 @@ fn worker(cmd_rx: Receiver<Cmd>, ui_tx: Sender<UiEvent>, preload: Vec<&'static s
                             text: raw.clone(),
                         });
                     }
-                    let _ = ui_tx.send(UiEvent::Final { raw, lang, app });
+                    let _ = ui_tx.send(UiEvent::Final { session_id, raw, lang, app });
                 }
                 notify_ui();
             }
@@ -1102,6 +1108,8 @@ fn start_recording(locked: bool) {
         _ => "Auto 🌐".into(),
     };
     state.confirm = false;
+    state.session_id += 1;
+    let session = state.session_id;
     state.recording = true;
     state.locked = locked;
     state.pill_solid.clear();
@@ -1123,8 +1131,12 @@ fn start_recording(locked: bool) {
         .cloned()
         .chain(state.cfg.dictionary.values().cloned())
         .collect();
+    debug_log(&format!(
+        "record_start session={session} lang={lang} app={app} locked={locked}"
+    ));
     if let Some(tx) = &state.cmd_tx {
         let _ = tx.send(Cmd::Start {
+            session_id: session,
             lang,
             gain: state.cfg.mic_gain,
             whisper: state.cfg.whisper_mode,
@@ -1157,6 +1169,10 @@ fn stop_recording(cancel: bool) {
     if !state.recording {
         return;
     }
+    debug_log(&format!(
+        "record_stop session={} cancel={cancel} words={}",
+        state.session_id, state.words
+    ));
     state.recording = false;
     state.locked = false;
     RECORDING.store(false, Ordering::SeqCst);
@@ -2193,7 +2209,7 @@ fn drain_ui_events() {
                     }
                 }
             }
-            UiEvent::Final { raw, lang, app } => finish_dictation(raw, lang, app),
+            UiEvent::Final { session_id, raw, lang, app } => finish_dictation(session_id, raw, lang, app),
         }
     }
     if dirty {
@@ -2201,7 +2217,24 @@ fn drain_ui_events() {
     }
 }
 
-fn finish_dictation(raw: String, lang: String, app: String) {
+fn finish_dictation(session: u64, raw: String, lang: String, app: String) {
+    // Insert idempotency: a session finishes/inserts at most once,
+    // however many times its Final is delivered.
+    {
+        let mut guard = STATE.lock().unwrap();
+        let Some(state) = guard.as_mut() else { return };
+        if !state.insert_gate.claim(session) {
+            debug_log(&format!(
+                "duplicate_final_dropped session={session} words={}",
+                raw.split_whitespace().count()
+            ));
+            return;
+        }
+    }
+    debug_log(&format!(
+        "final session={session} lang={lang} app={app} raw_words={}",
+        raw.split_whitespace().count()
+    ));
     let (text, method, send, mode_name) = {
         let guard = STATE.lock().unwrap();
         let Some(state) = guard.as_ref() else { return };
@@ -2234,6 +2267,7 @@ fn finish_dictation(raw: String, lang: String, app: String) {
     };
 
     if text.trim().is_empty() {
+        debug_log(&format!("insert_skipped session={session} reason=empty"));
         config::clear_draft();
         // Silent hide reads as "it ate my words". Say what happened.
         pill_message("🎙 Didn't catch that — hold the shortcut and speak a little longer");
@@ -2288,7 +2322,9 @@ fn finish_dictation(raw: String, lang: String, app: String) {
     }
     match insert::insert_text(&text, &method) {
         Ok(how) => {
-            eprintln!("inserted via {how} into {app}: {text}");
+            debug_log(&format!(
+                "insert session={session} how={how} app={app} words={words}"
+            ));
             if send {
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_millis(350));
@@ -4410,7 +4446,7 @@ fn build_settings_page(hwnd: HWND) {
 }
 
 fn build_about_page(hwnd: HWND) {
-    dash_heading(hwnd, "TinyDictation 0.4.2", 272, 98, 752);
+    dash_heading(hwnd, "TinyDictation 0.4.3", 272, 98, 752);
     dash_label(
         hwnd,
         "Fully offline voice dictation for සිංහල + English. No cloud, no account, no telemetry; audio is never stored.",
