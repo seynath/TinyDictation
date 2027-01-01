@@ -1,0 +1,48 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch TinyASR (pinned, sparse)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path vendor/tinyasr/Cargo.toml)) {
+            git clone --filter=blob:none --sparse --no-checkout https://github.com/dkaraush/tinyasr vendor/tinyasr
+            git -C vendor/tinyasr sparse-checkout set --no-cone '/*' '!/models/'
+            git -C vendor/tinyasr checkout 388ffb2eb7d3ba39d9c6b39272f2d6a47b1dc454
+          }
+      - name: Download models
+        shell: pwsh
+        run: ./scripts/download-models.ps1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test and build
+        run: |
+          cargo test --release
+          cargo build --release
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+      - name: Package installer and portable zip
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}".TrimStart("v")
+          ./installer/build-installer.ps1 -Version $version
+          ./installer/package-portable.ps1 -Version $version
+          Get-FileHash dist/*.exe, dist/*.zip -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content dist/SHA256SUMS.txt
+      - name: Create GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" dist/*-setup.exe dist/*-portable.zip dist/SHA256SUMS.txt `
+            --title "TinyDictation ${{ github.ref_name }}" `
+            --notes "Offline Sinhala/Singlish/English dictation for Windows. Unsigned build: SmartScreen may warn (More info -> Run anyway). Verify SHA256SUMS.txt."

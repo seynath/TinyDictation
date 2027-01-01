@@ -4,13 +4,17 @@
 //! overlay with acrylic blur, History + Settings + onboarding windows,
 //! worker thread owning mic + TinyASR sessions.
 //!
+//! v0.4: dashboard main window (Home/History/Dictionary/Snippets/
+//! Shortcuts/Settings/About), proper icon, configurable helper chords,
+//! and keyboard-hook fail-safes after the v0.3 stuck-Win incident
+//! (see hook_logic.rs for the root cause).
 //! v0.3: shortcut recorder + Fn-key diagnostic capture, real History UI,
 //! DWM acrylic/rounded/dark backdrop, auto-language (tinylid), whisper
 //! auto-gain, mouse side-button trigger, send-on-command, undo, file
 //! transcription with SRT, start-on-login, pause, sound cues, mic picker,
 //! DPAPI-encrypted history toggle, backup/restore.
 
-use crate::{asr, audio, cleanup, config, insert};
+use crate::{asr, audio, cleanup, config, hook_logic, insert};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -22,9 +26,9 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WP
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetTextExtentPoint32W, InvalidateRect, RoundRect, SelectObject, SetBkMode,
+    GetStockObject, GetTextExtentPoint32W, InvalidateRect, RoundRect, SelectObject, SetBkMode, NULL_BRUSH,
     SetTextColor, SetWindowRgn, TextOutW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
+    DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
     HBRUSH, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -35,11 +39,12 @@ use windows::Win32::System::Registry::{
     KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -47,6 +52,11 @@ const WM_WORKER: u32 = WM_APP + 2;
 const WM_OPEN_HISTORY: u32 = WM_APP + 10;
 const WM_UNDO: u32 = WM_APP + 11;
 const WM_CAPTURE_UPDATE: u32 = WM_APP + 12;
+const WM_OPEN_DASHBOARD: u32 = WM_APP + 13; // wparam = page
+const WM_TOGGLE_PAUSE: u32 = WM_APP + 14;
+const WM_PANIC_DISABLE: u32 = WM_APP + 15;
+const TIMER_WATCHDOG: usize = 3;
+const TIMER_DASH: usize = 4;
 const ID_LANG_SI: usize = 101;
 const ID_LANG_EN: usize = 102;
 const ID_HISTORY: usize = 103;
@@ -64,6 +74,8 @@ const ID_LANG_AUTO: usize = 114;
 const ID_OUTPUT_NATIVE: usize = 115;
 const ID_OUTPUT_SINGLISH: usize = 116;
 const ID_UNDO: usize = 117;
+const ID_OPEN_DASH: usize = 118;
+const ID_SHORTCUTS: usize = 119;
 const ID_CORR_SAVE: usize = 201;
 const ID_CORR_CANCEL: usize = 202;
 const TIMER_ID: usize = 1;
@@ -179,12 +191,26 @@ static MOUSE_BUTTON: AtomicU32 = AtomicU32::new(1);
 static PRESET: AtomicU8 = AtomicU8::new(0);
 static FN_VK: AtomicU32 = AtomicU32::new(0);
 static CUSTOM_VKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-static PRESSED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
-static SWALLOWED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static PRESSED: Mutex<hook_logic::KeyTracker> = Mutex::new(hook_logic::KeyTracker::new());
 static CHORD_ACTIVE: AtomicBool = AtomicBool::new(false);
-/// Capture mode for Settings: 0 none, 1 record shortcut, 2 test Fn key.
+/// Configurable helper chords (VK lists), synced from config.
+static HISTORY_VKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static UNDO_VKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static PAUSE_VKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// Capture mode: 0 none, 1 record shortcut, 2 test Fn key.
+/// Target for mode 1: 0 hold-to-talk, 1 history, 2 undo, 3 pause.
 static CAPTURE_MODE: AtomicU8 = AtomicU8::new(0);
+static CAPTURE_TARGET: AtomicU8 = AtomicU8::new(0);
+static CAPTURE_HWND: AtomicIsize = AtomicIsize::new(0);
+static CAPTURE_DEADLINE: Mutex<Option<Instant>> = Mutex::new(None);
 static CAPTURED: Mutex<Vec<(u32, u32, bool)>> = Mutex::new(Vec::new());
+static HOOK_KB: AtomicIsize = AtomicIsize::new(0);
+static HOOK_MOUSE: AtomicIsize = AtomicIsize::new(0);
+static DASH_HWND: AtomicIsize = AtomicIsize::new(0);
+static DASH_PAGE: AtomicU8 = AtomicU8::new(0);
+static DASH_HOT: AtomicU32 = AtomicU32::new(0);
+static DASH_HIST_FILTERED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static DASH_KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PILL_ALPHA: AtomicU32 = AtomicU32::new(243);
 static PILL_FADE_TARGET: AtomicU32 = AtomicU32::new(243);
 static HISTORY_FILTERED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
@@ -219,7 +245,14 @@ fn sync_hook_config(cfg: &config::Config) {
     PRESET.store(preset_id(&cfg.shortcut_preset), Ordering::SeqCst);
     FN_VK.store(cfg.fn_vk, Ordering::SeqCst);
     *CUSTOM_VKS.lock().unwrap() = cfg.custom_shortcut_vks.clone();
-    PAUSED.store(cfg.paused, Ordering::SeqCst);
+    *HISTORY_VKS.lock().unwrap() = cfg.history_shortcut_vks.clone();
+    *UNDO_VKS.lock().unwrap() = cfg.undo_shortcut_vks.clone();
+    *PAUSE_VKS.lock().unwrap() = cfg.pause_shortcut_vks.clone();
+    let was_paused = PAUSED.swap(cfg.paused, Ordering::SeqCst);
+    if cfg.paused && !was_paused {
+        // Pausing mid-chord must not strand a modifier in the OS.
+        reset_key_state("pause");
+    }
     MOUSE_TRIGGER.store(cfg.mouse_trigger, Ordering::SeqCst);
     MOUSE_BUTTON.store(cfg.mouse_button.max(1), Ordering::SeqCst);
     config::set_encrypt_history(cfg.encrypt_history);
@@ -262,6 +295,35 @@ fn chord_label(cfg: &config::Config) -> String {
     }
 }
 
+fn vks_label(vks: &[u32]) -> String {
+    vks.iter().map(|v| vk_name(*v)).collect::<Vec<_>>().join(" + ")
+}
+
+/// Clear all tracked key state and synthetically release every modifier.
+/// The universal fail-safe: dictation end/cancel, pause, quit, panic,
+/// watchdog, capture end.
+fn reset_key_state(reason: &str) {
+    PRESSED.lock().unwrap().clear();
+    CHORD_ACTIVE.store(false, Ordering::SeqCst);
+    insert::release_all_modifiers();
+    debug_log(&format!("key state reset ({reason}); modifiers released"));
+}
+
+fn end_capture(reason: &str) {
+    if CAPTURE_MODE.swap(0, Ordering::SeqCst) != 0 {
+        *CAPTURE_DEADLINE.lock().unwrap() = None;
+        reset_key_state(reason);
+    }
+}
+
+fn start_capture(mode: u8, target: u8, hwnd: HWND) {
+    CAPTURED.lock().unwrap().clear();
+    CAPTURE_TARGET.store(target, Ordering::SeqCst);
+    CAPTURE_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+    *CAPTURE_DEADLINE.lock().unwrap() = Some(Instant::now() + Duration::from_secs(10));
+    CAPTURE_MODE.store(mode, Ordering::SeqCst);
+}
+
 pub fn debug_log(msg: &str) {
     let path = config::base_dir().join("data").join("debug.log");
     if let Some(parent) = path.parent() {
@@ -290,7 +352,7 @@ fn scaled(v: i32) -> i32 {
     (v as f32 * dpi_scale()).round() as i32
 }
 
-pub fn run() {
+pub fn run(show_dashboard: bool) {
     // Crash log: a tray app must never die silently.
     std::panic::set_hook(Box::new(|info| {
         let path = config::base_dir().join("data").join("crash.log");
@@ -303,6 +365,7 @@ pub fn run() {
             let _ = f.write_all(line.as_bytes());
         }
         eprintln!("{line}");
+        insert::release_all_modifiers();
     }));
     // Single instance: two tray apps would fight over the hotkey.
     unsafe {
@@ -311,8 +374,13 @@ pub fn run() {
         let name = wide("TinyDictationSingleInstance");
         let _mutex = CreateMutexExW(None, PCWSTR(name.as_ptr()), 0, 0x0010_0000);
         if GetLastError().0 == 183 {
-            // ERROR_ALREADY_EXISTS
-            eprintln!("TinyDictation already running; exiting.");
+            // ERROR_ALREADY_EXISTS: ask the running instance to show its
+            // dashboard (desktop/Start shortcut behaviour), then exit.
+            let existing = FindWindowW(PCWSTR(wide("TinyDictationMain").as_ptr()), None);
+            if let Ok(hwnd) = existing {
+                let _ = PostMessageW(hwnd, WM_OPEN_DASHBOARD, WPARAM(0), LPARAM(0));
+            }
+            eprintln!("TinyDictation already running; opening its dashboard.");
             return;
         }
         // Leak the handle intentionally: held for process lifetime.
@@ -362,14 +430,17 @@ pub fn run() {
     unsafe {
         let instance = GetModuleHandleW(None).unwrap();
         let class_name = wide("TinyDictationMain");
-        let wc = WNDCLASSW {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(main_proc),
             hInstance: instance.into(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: load_app_icon(false),
+            hIconSm: load_app_icon(false),
             ..Default::default()
         };
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
 
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -423,30 +494,39 @@ pub fn run() {
             ("TinyDictationHistory", history_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
             ("TinyDictationSettings", settings_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
             ("TinyDictationOnboarding", onboarding_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
+            ("TinyDictationDashboard", dashboard_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT),
         ] {
             let cn = wide(name);
-            let wc2 = WNDCLASSW {
+            let wc2 = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(proc_),
                 hInstance: instance.into(),
                 lpszClassName: PCWSTR(cn.as_ptr()),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-                hbrBackground: CreateSolidBrush(COLORREF(0x00221a12)),
+                hbrBackground: CreateSolidBrush(COLORREF(0x001a1410)),
+                hIcon: load_app_icon(false),
+                hIconSm: load_app_icon(false),
                 ..Default::default()
             };
-            RegisterClassW(&wc2);
+            let reg = RegisterClassExW(&wc2);
+            if reg == 0 {
+                debug_log(&format!("RegisterClassExW failed for {name}"));
+            }
         }
         apply_blur(pill);
 
         debug_log("windows created, adding tray icon");
         add_tray_icon(hwnd);
         debug_log("tray icon added, installing hook");
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0)
-            .expect("install keyboard hook");
-        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0).ok();
+        install_hooks();
+        SetTimer(hwnd, TIMER_WATCHDOG, 1000, None);
         debug_log("hook installed, entering message loop");
         eprintln!("TinyDictation running. Hold the shortcut to dictate; tray icon for menu.");
         if show_onboarding {
             open_onboarding();
+        }
+        if show_dashboard {
+            open_dashboard(0);
         }
 
         if recovered.is_some() {
@@ -469,10 +549,8 @@ pub fn run() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let _ = UnhookWindowsHookEx(hook);
-        if let Some(mh) = mouse_hook {
-            let _ = UnhookWindowsHookEx(mh);
-        }
+        reset_key_state("quit");
+        remove_hooks();
         remove_tray_icon(hwnd);
     }
 }
@@ -525,12 +603,40 @@ unsafe fn add_tray_icon(hwnd: HWND) {
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
+        hIcon: load_app_icon(false),
         ..Default::default()
     };
     let tip = wide(&tray_tooltip());
     data.szTip[..tip.len().min(127)].copy_from_slice(&tip[..tip.len().min(127)]);
     let _ = Shell_NotifyIconW(NIM_ADD, &data);
+}
+
+/// Embedded icon resources (assets/tinydictation.rc): 1 = normal,
+/// 2 = recording (red dot). Falls back to the stock icon if resources
+/// were not embedded (e.g. rc.exe missing at build time).
+unsafe fn load_app_icon(recording: bool) -> HICON {
+    let instance = GetModuleHandleW(None).unwrap_or_default();
+    LoadIconW(
+        instance,
+        PCWSTR(if recording { 2usize } else { 1usize } as *const u16),
+    )
+    .unwrap_or_else(|_| LoadIconW(None, IDI_APPLICATION).unwrap_or_default())
+}
+
+unsafe fn update_tray_icon() {
+    let hwnd = MAIN_HWND.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return;
+    }
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: HWND(hwnd as *mut _),
+        uID: 1,
+        uFlags: NIF_ICON,
+        hIcon: load_app_icon(RECORDING.load(Ordering::SeqCst)),
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &mut data);
 }
 
 unsafe fn update_tray_tooltip() {
@@ -981,7 +1087,9 @@ fn start_recording(locked: bool) {
             SetTimer(HWND(main as *mut _), TIMER_ID, 250, None);
         }
     }
+    unsafe { update_tray_icon() };
     show_pill(true);
+    refresh_dashboard();
 }
 
 fn stop_recording(cancel: bool) {
@@ -999,7 +1107,11 @@ fn stop_recording(cancel: bool) {
         let _ = tx.send(if cancel { Cmd::Cancel } else { Cmd::Stop });
     }
     drop(guard);
+    // Dictation end/cancel: never leave a modifier stranded in the OS.
+    insert::release_all_modifiers();
+    unsafe { update_tray_icon() };
     repaint_pill();
+    refresh_dashboard();
 }
 
 fn pill_rows_for(text_chars: usize) -> i32 {
@@ -1128,51 +1240,130 @@ fn repaint_pill() {
 
 // ---------- shortcut engine (keyboard + mouse hooks) ----------
 // Keep hooks FAST: Windows silently drops slow low-level hooks.
+// Fail-safes (v0.4, after the stuck-Win incident — see hook_logic.rs):
+//  * keyup swallowed ONLY if its first keydown was (paired tracking);
+//  * injected events (our own SendInput paste/undo) are ignored;
+//  * plain typing keys are never swallowed outside explicit capture;
+//  * capture (recorder/Fn test) times out after 10 s, Esc aborts;
+//  * Ctrl+Alt+Shift+Esc = panic: unhook + release all modifiers;
+//  * watchdog reconciles tracked keys against physical state;
+//  * a panicking hook callback disables itself instead of wedging input.
 
 fn normalize_vk(vk: u32) -> u32 {
-    match vk {
-        0xA2 | 0xA3 => 0x11, // ctrl
-        0xA4 | 0xA5 => 0x12, // alt
-        0xA0 | 0xA1 => 0x10, // shift
-        0x5C => 0x5B,        // win
-        other => other,
+    hook_logic::normalize_vk(vk)
+}
+
+fn chord_satisfied_now(pressed: &[u32]) -> bool {
+    let custom = CUSTOM_VKS.lock().unwrap().clone();
+    hook_logic::chord_satisfied(
+        pressed,
+        PRESET.load(Ordering::SeqCst),
+        FN_VK.load(Ordering::SeqCst),
+        &custom,
+    )
+}
+
+unsafe fn install_hooks() {
+    let instance = GetModuleHandleW(None).unwrap_or_default();
+    if HOOK_KB.load(Ordering::SeqCst) == 0 {
+        if let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), instance, 0) {
+            HOOK_KB.store(hook.0 as isize, Ordering::SeqCst);
+        }
+    }
+    if HOOK_MOUSE.load(Ordering::SeqCst) == 0 {
+        if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), instance, 0) {
+            HOOK_MOUSE.store(hook.0 as isize, Ordering::SeqCst);
+        }
     }
 }
 
-/// Is the configured hold-to-talk chord currently satisfied?
-fn chord_satisfied(pressed: &[u32]) -> bool {
-    let has = |vk: u32| pressed.iter().any(|p| normalize_vk(*p) == vk);
-    let has_raw = |vk: u32| pressed.contains(&vk);
-    match PRESET.load(Ordering::SeqCst) {
-        1 => {
-            let fn_vk = FN_VK.load(Ordering::SeqCst);
-            fn_vk != 0 && has(0x11) && has_raw(fn_vk)
-        }
-        2 => has_raw(0xA3), // Right Ctrl alone
-        3 => has_raw(0x14), // CapsLock
-        4 => has(0x11) && has(0x12),
-        5 => {
-            let custom = CUSTOM_VKS.lock().unwrap();
-            !custom.is_empty() && custom.iter().all(|v| has(normalize_vk(*v)) || has_raw(*v))
-        }
-        _ => has(0x11) && has(0x5B), // Ctrl+Win
+unsafe fn remove_hooks() {
+    let kb = HOOK_KB.swap(0, Ordering::SeqCst);
+    if kb != 0 {
+        let _ = UnhookWindowsHookEx(HHOOK(kb as *mut _));
+    }
+    let ms = HOOK_MOUSE.swap(0, Ordering::SeqCst);
+    if ms != 0 {
+        let _ = UnhookWindowsHookEx(HHOOK(ms as *mut _));
     }
 }
 
-/// Keys we swallow so the chord doesn't trigger OS actions (Start menu,
-/// Alt menu, CapsLock toggle, Fn firmware combos that reach Windows).
-fn should_swallow(vk: u32, pressed_before: &[u32]) -> bool {
-    let preset = PRESET.load(Ordering::SeqCst);
-    let ctrl = pressed_before.iter().any(|p| normalize_vk(*p) == 0x11);
-    match vk {
-        0x5B | 0x5C => ctrl,                       // Win while Ctrl held
-        0xA4 | 0xA5 | 0x12 => preset == 4 && ctrl,  // Alt in Ctrl+Alt
-        0x14 => preset == 3,                        // CapsLock preset
-        _ => {
-            (preset == 1 && vk == FN_VK.load(Ordering::SeqCst) && vk != 0)
-                || (preset == 5
-                    && CUSTOM_VKS.lock().unwrap().iter().any(|v| normalize_vk(*v) == normalize_vk(vk))
-                    && CHORD_ACTIVE.load(Ordering::SeqCst))
+/// Panic disable: unhook everything, release modifiers, pause. Resume
+/// from the tray re-installs the hooks.
+fn panic_disable_hook() {
+    debug_log("PANIC disable: unhooking keyboard/mouse, releasing modifiers");
+    end_capture("panic");
+    reset_key_state("panic");
+    unsafe { remove_hooks() };
+    with_cfg(|cfg| cfg.paused = true);
+    pill_message("⛔ Shortcut hook disabled (panic). Resume from the tray menu to re-enable.");
+}
+
+fn toggle_pause() {
+    let paused = {
+        let mut guard = STATE.lock().unwrap();
+        match guard.as_mut() {
+            Some(state) => {
+                state.cfg.paused = !state.cfg.paused;
+                config::save(&state.cfg);
+                sync_hook_config(&state.cfg);
+                state.cfg.paused
+            }
+            None => false,
+        }
+    };
+    if !paused {
+        unsafe { install_hooks() };
+    }
+    unsafe { update_tray_tooltip() };
+    pill_message(if paused { "⏸ Paused" } else { "▶ Resumed" });
+    refresh_dashboard();
+}
+
+/// 1 s watchdog on the main window: capture timeout + drop tracked keys
+/// whose physical keyup we missed (secure desktop, UAC, focus switch),
+/// releasing modifiers so nothing can stay stuck.
+fn watchdog_tick() {
+    if CAPTURE_MODE.load(Ordering::SeqCst) != 0 {
+        let expired = CAPTURE_DEADLINE
+            .lock()
+            .unwrap()
+            .map(|d| Instant::now() > d)
+            .unwrap_or(false);
+        if expired {
+            end_capture("capture timeout");
+            let target = CAPTURE_HWND.load(Ordering::SeqCst);
+            if target != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        HWND(target as *mut _),
+                        WM_CAPTURE_UPDATE,
+                        WPARAM(usize::MAX),
+                        LPARAM(0),
+                    );
+                }
+            }
+            debug_log("capture timed out after 10s; released modifiers");
+        }
+    }
+    let dropped = {
+        let mut pressed = PRESSED.lock().unwrap();
+        if pressed.is_empty() {
+            Vec::new()
+        } else {
+            pressed.retain_physically_down(|vk| unsafe {
+                GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0
+            })
+        }
+    };
+    if !dropped.is_empty() {
+        debug_log(&format!(
+            "watchdog: dropped stale tracked keys {dropped:02X?}; releasing modifiers"
+        ));
+        insert::release_all_modifiers();
+        let pressed = PRESSED.lock().unwrap().vks();
+        if !chord_satisfied_now(&pressed) && CHORD_ACTIVE.swap(false, Ordering::SeqCst) {
+            chord_released();
         }
     }
 }
@@ -1218,105 +1409,177 @@ fn chord_released() {
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
-        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let vk = kb.vkCode;
-        let scan = kb.scanCode;
-        let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
-        let up = wparam.0 as u32 == WM_KEYUP || wparam.0 as u32 == WM_SYSKEYUP;
-
-        // Settings capture modes (record shortcut / test Fn key). Every
-        // key event is recorded with VK + scancode so we can discover
-        // whether this laptop's Fn key reaches Windows at all.
-        let capture = CAPTURE_MODE.load(Ordering::SeqCst);
-        if capture != 0 && (down || up) {
-            {
-                let mut cap = CAPTURED.lock().unwrap();
-                if cap.len() < 64 {
-                    cap.push((vk, scan, down));
-                }
+    // A panicking hook must never wedge the user's keyboard: disable
+    // ourselves and pass the event through.
+    match std::panic::catch_unwind(|| keyboard_hook_inner(code, wparam, lparam)) {
+        Ok(result) => result,
+        Err(_) => {
+            PAUSED.store(true, Ordering::SeqCst);
+            PRESSED.lock().unwrap().clear();
+            CHORD_ACTIVE.store(false, Ordering::SeqCst);
+            insert::release_all_modifiers();
+            let main = MAIN_HWND.load(Ordering::SeqCst);
+            if main != 0 {
+                let _ = PostMessageW(HWND(main as *mut _), WM_PANIC_DISABLE, WPARAM(0), LPARAM(0));
             }
-            debug_log(&format!(
-                "keycapture mode={capture} vk=0x{vk:02X} scan=0x{scan:02X} {} flags=0x{:X}",
-                if down { "down" } else { "up" },
-                kb.flags.0
-            ));
-            let settings = SETTINGS_HWND.load(Ordering::SeqCst);
-            if settings != 0 {
-                let _ = PostMessageW(HWND(settings as *mut _), WM_CAPTURE_UPDATE, WPARAM(0), LPARAM(0));
-            }
-            if capture == 1 {
-                return LRESULT(1); // swallow while recording a shortcut
-            }
-            // Fn test: observe only, don't swallow.
+            CallNextHookEx(None, code, wparam, lparam)
         }
+    }
+}
 
-        if PAUSED.load(Ordering::SeqCst) {
+unsafe fn keyboard_hook_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code < 0 {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+    let vk = kb.vkCode;
+    let scan = kb.scanCode;
+    let down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+    let up = wparam.0 as u32 == WM_KEYUP || wparam.0 as u32 == WM_SYSKEYUP;
+    if !down && !up {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    // Ignore injected events (LLKHF_INJECTED = 0x10): our own paste
+    // Ctrl+V / undo backspaces / modifier releases must not feed back
+    // into shortcut state.
+    if kb.flags.0 & 0x10 != 0 {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+
+    // Panic combo works even while paused: Ctrl+Alt+Shift+Esc.
+    if down && vk == 0x1B {
+        let pressed = PRESSED.lock().unwrap().vks();
+        let has = |v: u32| pressed.iter().any(|p| normalize_vk(*p) == v);
+        if has(0x11) && has(0x12) && has(0x10) {
+            let main = MAIN_HWND.load(Ordering::SeqCst);
+            if main != 0 {
+                let _ = PostMessageW(HWND(main as *mut _), WM_PANIC_DISABLE, WPARAM(0), LPARAM(0));
+            }
+            PRESSED.lock().unwrap().key_down(vk, true);
+            return LRESULT(1);
+        }
+    }
+
+    // Capture modes (record shortcut / test Fn). Recorder swallows so
+    // the chord being recorded does not trigger OS actions; it is
+    // time-boxed (watchdog) and Esc aborts. Fn test only observes.
+    let capture = CAPTURE_MODE.load(Ordering::SeqCst);
+    if capture != 0 {
+        if down && vk == 0x1B {
+            end_capture("capture Esc abort");
+            let target = CAPTURE_HWND.load(Ordering::SeqCst);
+            if target != 0 {
+                let _ = PostMessageW(
+                    HWND(target as *mut _),
+                    WM_CAPTURE_UPDATE,
+                    WPARAM(usize::MAX),
+                    LPARAM(0),
+                );
+            }
+            PRESSED.lock().unwrap().key_down(vk, true);
+            return LRESULT(1);
+        }
+        {
+            let mut cap = CAPTURED.lock().unwrap();
+            if cap.len() < 64 {
+                cap.push((vk, scan, down));
+            }
+        }
+        debug_log(&format!(
+            "keycapture mode={capture} vk=0x{vk:02X} scan=0x{scan:02X} {} flags=0x{:X}",
+            if down { "down" } else { "up" },
+            kb.flags.0
+        ));
+        let target = CAPTURE_HWND.load(Ordering::SeqCst);
+        if target != 0 {
+            let _ = PostMessageW(HWND(target as *mut _), WM_CAPTURE_UPDATE, WPARAM(0), LPARAM(0));
+        }
+        if capture == 1 {
+            // Paired tracking so a keyup after capture ends still
+            // matches its swallowed keydown decision.
+            let swallow = if down {
+                PRESSED.lock().unwrap().key_down(vk, true)
+            } else {
+                PRESSED.lock().unwrap().key_up(vk)
+            };
+            if swallow {
+                return LRESULT(1);
+            }
             return CallNextHookEx(None, code, wparam, lparam);
         }
+        // Fn test: observe only; track pairing, never trigger dictation.
+        if down {
+            PRESSED.lock().unwrap().key_down(vk, false);
+        } else {
+            PRESSED.lock().unwrap().key_up(vk);
+        }
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
 
-        // Global helpers: Ctrl+Alt+H = History, Ctrl+Alt+Z = undo.
-        if down && (vk == 0x48 || vk == 0x5A) {
-            let pressed = PRESSED.lock().unwrap();
-            let ctrl = pressed.iter().any(|p| normalize_vk(*p) == 0x11);
-            let alt = pressed.iter().any(|p| normalize_vk(*p) == 0x12);
-            drop(pressed);
-            if ctrl && alt {
+    if PAUSED.load(Ordering::SeqCst) {
+        // Pass everything, but keep pairing state truthful so resuming
+        // mid-hold cannot strand anything.
+        if down {
+            PRESSED.lock().unwrap().key_down(vk, false);
+        } else {
+            PRESSED.lock().unwrap().key_up(vk);
+        }
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+
+    if down {
+        let pressed_before = PRESSED.lock().unwrap().vks();
+        // Configurable helper chords: History / Undo / Pause.
+        let helpers: [(Vec<u32>, u32); 3] = [
+            (HISTORY_VKS.lock().unwrap().clone(), WM_OPEN_HISTORY),
+            (UNDO_VKS.lock().unwrap().clone(), WM_UNDO),
+            (PAUSE_VKS.lock().unwrap().clone(), WM_TOGGLE_PAUSE),
+        ];
+        for (chord, msg) in helpers {
+            if hook_logic::helper_triggered(vk, &pressed_before, &chord) {
+                if pressed_before.contains(&vk) {
+                    return LRESULT(1); // auto-repeat: already fired
+                }
                 let main = MAIN_HWND.load(Ordering::SeqCst);
                 if main != 0 {
-                    let msg = if vk == 0x48 { WM_OPEN_HISTORY } else { WM_UNDO };
                     let _ = PostMessageW(HWND(main as *mut _), msg, WPARAM(0), LPARAM(0));
                 }
+                PRESSED.lock().unwrap().key_down(vk, true);
                 return LRESULT(1);
             }
         }
-
-        if vk == 0x1B && down && RECORDING.load(Ordering::SeqCst) {
+        // Esc cancels a recording (paired swallow).
+        if vk == 0x1B && RECORDING.load(Ordering::SeqCst) {
+            PRESSED.lock().unwrap().key_down(vk, true);
             stop_recording(true);
             return LRESULT(1);
         }
-
-        if down {
-            let mut pressed = PRESSED.lock().unwrap();
-            let repeat = pressed.contains(&vk);
-            let swallow = should_swallow(vk, &pressed);
-            if !repeat {
-                pressed.push(vk);
-            }
-            let satisfied = chord_satisfied(&pressed);
-            drop(pressed);
-            if swallow {
-                let mut sw = SWALLOWED.lock().unwrap();
-                if !sw.contains(&vk) {
-                    sw.push(vk);
-                }
-            }
-            if satisfied && !CHORD_ACTIVE.swap(true, Ordering::SeqCst) {
-                chord_pressed();
-            }
-            if swallow {
-                return LRESULT(1);
-            }
-        } else if up {
-            let was_swallowed = {
-                let mut sw = SWALLOWED.lock().unwrap();
-                if let Some(i) = sw.iter().position(|v| *v == vk) {
-                    sw.remove(i);
-                    true
-                } else {
-                    false
-                }
-            };
-            let mut pressed = PRESSED.lock().unwrap();
-            pressed.retain(|p| *p != vk);
-            let satisfied = chord_satisfied(&pressed);
-            drop(pressed);
-            if !satisfied && CHORD_ACTIVE.swap(false, Ordering::SeqCst) {
-                chord_released();
-            }
-            if was_swallowed {
-                return LRESULT(1);
-            }
+        let custom = CUSTOM_VKS.lock().unwrap().clone();
+        let want_swallow = hook_logic::should_swallow(
+            vk,
+            &pressed_before,
+            PRESET.load(Ordering::SeqCst),
+            FN_VK.load(Ordering::SeqCst),
+            &custom,
+            CHORD_ACTIVE.load(Ordering::SeqCst),
+        );
+        let swallow = PRESSED.lock().unwrap().key_down(vk, want_swallow);
+        let pressed = PRESSED.lock().unwrap().vks();
+        if chord_satisfied_now(&pressed) && !CHORD_ACTIVE.swap(true, Ordering::SeqCst) {
+            chord_pressed();
+        }
+        if swallow {
+            return LRESULT(1);
+        }
+    } else {
+        // Keyup swallowed only if its first keydown was (pairing).
+        let swallow = PRESSED.lock().unwrap().key_up(vk);
+        let pressed = PRESSED.lock().unwrap().vks();
+        if !chord_satisfied_now(&pressed) && CHORD_ACTIVE.swap(false, Ordering::SeqCst) {
+            chord_released();
+        }
+        if swallow {
+            return LRESULT(1);
         }
     }
     CallNextHookEx(None, code, wparam, lparam)
@@ -1358,7 +1621,9 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             LRESULT(0)
         }
         WM_TIMER => {
-            if RECORDING.load(Ordering::SeqCst) {
+            if wparam.0 == TIMER_WATCHDOG {
+                watchdog_tick();
+            } else if RECORDING.load(Ordering::SeqCst) {
                 repaint_pill();
             }
             LRESULT(0)
@@ -1367,15 +1632,25 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             let event = (lparam.0 as u32) & 0xffff;
             if event == WM_RBUTTONUP {
                 show_tray_menu(hwnd);
-            } else if event == WM_LBUTTONUP {
-                open_history();
-            } else if event == WM_LBUTTONDBLCLK {
-                open_settings();
+            } else if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                open_dashboard(0);
             }
             LRESULT(0)
         }
         WM_OPEN_HISTORY => {
-            open_history();
+            open_dashboard(1);
+            LRESULT(0)
+        }
+        WM_OPEN_DASHBOARD => {
+            open_dashboard(wparam.0 as u8);
+            LRESULT(0)
+        }
+        WM_TOGGLE_PAUSE => {
+            toggle_pause();
+            LRESULT(0)
+        }
+        WM_PANIC_DISABLE => {
+            panic_disable_hook();
             LRESULT(0)
         }
         WM_UNDO => {
@@ -1957,7 +2232,9 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let item = |id: usize, label: String| {
         let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(wide(&label).as_ptr()));
     };
-    item(ID_HISTORY, "History…  (Ctrl+Alt+H)".into());
+    item(ID_OPEN_DASH, "Open TinyDictation".into());
+    item(ID_HISTORY, "History…".into());
+    item(ID_SHORTCUTS, "Shortcuts…".into());
     item(ID_SETTINGS, format!("Settings…  (shortcut: {chord})"));
     item(ID_TRANSCRIBE_FILE, "Transcribe file… (txt + srt)".into());
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -2023,26 +2300,13 @@ fn handle_menu(hwnd: HWND, id: usize) {
             repaint_pill();
         }
         ID_ADD_CORRECTION => open_correction_dialog(),
-        ID_HISTORY => open_history(),
-        ID_SETTINGS => open_settings(),
+        ID_OPEN_DASH => open_dashboard(0),
+        ID_HISTORY => open_dashboard(1),
+        ID_SHORTCUTS => open_dashboard(4),
+        ID_SETTINGS => open_dashboard(5),
         ID_TRANSCRIBE_FILE => pick_and_transcribe_file(),
         ID_UNDO => undo_last(),
-        ID_PAUSE => {
-            let paused = {
-                let mut guard = STATE.lock().unwrap();
-                match guard.as_mut() {
-                    Some(state) => {
-                        state.cfg.paused = !state.cfg.paused;
-                        config::save(&state.cfg);
-                        sync_hook_config(&state.cfg);
-                        state.cfg.paused
-                    }
-                    None => false,
-                }
-            };
-            unsafe { update_tray_tooltip() };
-            pill_message(if paused { "⏸ Paused" } else { "▶ Resumed" });
-        }
+        ID_PAUSE => toggle_pause(),
         ID_CONFIG => open_path(&config::config_path()),
         ID_STATS => {
             let stats = config::stats_line();
@@ -2056,6 +2320,7 @@ fn handle_menu(hwnd: HWND, id: usize) {
             }
         }
         ID_QUIT => unsafe {
+            reset_key_state("quit");
             PostQuitMessage(0);
         },
         _ => {}
@@ -2279,6 +2544,24 @@ fn make_child(
     h: i32,
     id: usize,
 ) -> HWND {
+    make_child_ex(parent, class, text, style, x, y, w, h, id, "Nirmala UI", 10, 400)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_child_ex(
+    parent: HWND,
+    class: &str,
+    text: &str,
+    style: WINDOW_STYLE,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    id: usize,
+    face: &str,
+    points: i32,
+    weight: i32,
+) -> HWND {
     unsafe {
         let instance = GetModuleHandleW(None).unwrap();
         let child = CreateWindowExW(
@@ -2296,7 +2579,7 @@ fn make_child(
             None,
         )
         .unwrap_or_default();
-        let font = make_font("Nirmala UI", 10, 400);
+        let font = make_font(face, points, weight);
         SendMessageW(child, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
         child
     }
@@ -2927,8 +3210,10 @@ fn refresh_settings(hwnd: HWND) {
     settings_status(
         hwnd,
         &format!(
-            "Current shortcut: {}  ·  double-tap = hands-free lock · Esc = cancel · Ctrl+Alt+H = History · Ctrl+Alt+Z = undo",
-            chord_label(&cfg)
+            "Current shortcut: {}  ·  double-tap = hands-free lock · Esc = cancel · {} = History · {} = undo",
+            chord_label(&cfg),
+            vks_label(&cfg.history_shortcut_vks),
+            vks_label(&cfg.undo_shortcut_vks)
         ),
     );
 }
@@ -2990,7 +3275,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 settings_status(hwnd, &format!("Recording… hold your shortcut, then release. Seen: {desc}"));
                 if held.is_empty() && chord.len() >= 2 {
-                    CAPTURE_MODE.store(0, Ordering::SeqCst);
+                    end_capture("shortcut recorded");
                     let normalized: Vec<u32> = chord.iter().map(|v| normalize_vk(*v)).collect();
                     with_cfg(|cfg| {
                         cfg.custom_shortcut_vks = normalized.clone();
@@ -3017,17 +3302,15 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     refresh_settings(hwnd);
                 }
                 ID_S_RECORD => {
-                    CAPTURED.lock().unwrap().clear();
-                    CAPTURE_MODE.store(1, Ordering::SeqCst);
+                    start_capture(1, 0, hwnd);
                     settings_status(hwnd, "Recording… hold your shortcut (2+ keys), then release all keys.");
                 }
                 ID_S_TEST_FN => {
                     if CAPTURE_MODE.load(Ordering::SeqCst) == 2 {
-                        CAPTURE_MODE.store(0, Ordering::SeqCst);
+                        end_capture("fn test stopped");
                         refresh_settings(hwnd);
                     } else {
-                        CAPTURED.lock().unwrap().clear();
-                        CAPTURE_MODE.store(2, Ordering::SeqCst);
+                        start_capture(2, 0, hwnd);
                         settings_status(
                             hwnd,
                             "Fn test running: press Fn alone, then Ctrl+Fn. Click Test Fn key again to stop. (Also logged to data/debug.log)",
@@ -3120,7 +3403,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 ID_S_CONFIG_JSON => open_path(&config::config_path()),
                 ID_S_ONBOARDING => open_onboarding(),
                 ID_S_CLOSE => {
-                    CAPTURE_MODE.store(0, Ordering::SeqCst);
+                    end_capture("settings closed");
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
                 _ => {}
@@ -3128,7 +3411,7 @@ unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             LRESULT(0)
         }
         WM_CLOSE => {
-            CAPTURE_MODE.store(0, Ordering::SeqCst);
+            end_capture("settings closed");
             let _ = ShowWindow(hwnd, SW_HIDE);
             LRESULT(0)
         }
@@ -3283,5 +3566,1236 @@ unsafe extern "system" fn onboarding_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ---------- Dashboard (v0.4 main window) ----------
+// Native Win32, owner-drawn dark UI over DWM acrylic: sidebar nav +
+// Home / History / Dictionary / Snippets / Shortcuts / Settings /
+// About. Close hides to tray; tray click / desktop shortcut reopen it.
+
+const DASH_PAGES: [&str; 7] = [
+    "Home", "History", "Dictionary", "Snippets", "Shortcuts", "Settings", "About",
+];
+const ID_NAV_BASE: usize = 700; // +page
+const ID_D_STATUS: usize = 799;
+const ID_D_TRY: usize = 720;
+const ID_D_MIC_LEVEL: usize = 721;
+const ID_D_MIC_TEST: usize = 722;
+const ID_D_RECENT: usize = 723;
+const ID_D_LANG_BASE: usize = 730; // si/en/auto
+const ID_D_MODE_BASE: usize = 733; // raw/clean/meaning
+const ID_D_OUT_BASE: usize = 736; // native/singlish
+const ID_D_HIST_SEARCH: usize = 740;
+const ID_D_HIST_LIST: usize = 741;
+const ID_D_HIST_DETAIL: usize = 742;
+const ID_D_HIST_BASE: usize = 743; // copy/reinsert/save/delete/export
+const ID_D_LIST: usize = 750; // dictionary/snippets main list
+const ID_D_VOCAB_LIST: usize = 751;
+const ID_D_EDIT_A: usize = 752;
+const ID_D_EDIT_B: usize = 753;
+const ID_D_VOCAB_EDIT: usize = 754;
+const ID_D_ADD: usize = 755;
+const ID_D_DELETE: usize = 756;
+const ID_D_VOCAB_ADD: usize = 757;
+const ID_D_VOCAB_DELETE: usize = 758;
+const ID_D_PRESET_BASE: usize = 760; // +0..5
+const ID_D_CHANGE_BASE: usize = 766; // talk/history/undo/pause
+const ID_D_TEST_FN: usize = 770;
+const ID_D_RESET_KEYS: usize = 771;
+const ID_D_CHK_BASE: usize = 780; // +0..8 checkboxes
+const ID_D_PRELOAD: usize = 790;
+const ID_D_MIC_COMBO: usize = 791;
+const ID_D_ACT_BASE: usize = 792; // file/backup/restore/export/json/onboarding (792..797)
+
+// COLORREF is 0x00BBGGRR.
+const COL_BG: COLORREF = COLORREF(0x001d1612); // #12161d
+const COL_SIDEBAR: COLORREF = COLORREF(0x0015100d); // #0d1015
+const COL_CARD: COLORREF = COLORREF(0x002c211b); // #1b212c
+const COL_CARD_HOVER: COLORREF = COLORREF(0x003a2c23); // #232c3a
+const COL_ACCENT: COLORREF = COLORREF(0x00bfd42d); // teal #2dd4bf
+const COL_ACCENT_DARK: COLORREF = COLORREF(0x007a5f0f); // #0f5f7a-ish
+const COL_TEXT: COLORREF = COLORREF(0x00f5ede8); // #e8edf5
+const COL_MUTED: COLORREF = COLORREF(0x00baa79a); // #9aa7ba
+const COL_DANGER: COLORREF = COLORREF(0x007171f8); // #f87171
+const COL_BORDER: COLORREF = COLORREF(0x0043382e); // #2e3843
+
+static DASH_SELECTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static DASH_PRIMARY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static DASH_MUTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn dash_cfg() -> Option<config::Config> {
+    STATE.lock().unwrap().as_ref().map(|s| s.cfg.clone())
+}
+
+fn open_dashboard(page: u8) {
+    debug_log(&format!("open_dashboard page={page}"));
+    unsafe {
+        let existing = DASH_HWND.load(Ordering::SeqCst);
+        if existing != 0 {
+            let hwnd = HWND(existing as *mut _);
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            if DASH_PAGE.load(Ordering::SeqCst) != page {
+                DASH_PAGE.store(page, Ordering::SeqCst);
+                rebuild_dashboard(hwnd);
+            } else {
+                refresh_dashboard();
+            }
+            return;
+        }
+        let Some(hwnd) = centered_window("TinyDictationDashboard", "TinyDictation", 1100, 760)
+        else {
+            debug_log("dashboard window creation FAILED");
+            return;
+        };
+        debug_log("dashboard window created");
+        DASH_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        DASH_PAGE.store(page.min(6), Ordering::SeqCst);
+        SetTimer(hwnd, TIMER_DASH, 120, None);
+        rebuild_dashboard(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+/// Rebuild Home in place (status/stats changed) without clobbering
+/// other pages' in-progress edits.
+fn refresh_dashboard() {
+    let existing = DASH_HWND.load(Ordering::SeqCst);
+    if existing == 0 {
+        return;
+    }
+    unsafe {
+        let hwnd = HWND(existing as *mut _);
+        if DASH_PAGE.load(Ordering::SeqCst) == 0 && IsWindowVisible(hwnd).as_bool() {
+            rebuild_dashboard(hwnd);
+        } else {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+    }
+}
+
+unsafe extern "system" fn enum_children_cb(hwnd: HWND, lparam: LPARAM) -> windows::Win32::Foundation::BOOL {
+    let list = &mut *(lparam.0 as *mut Vec<HWND>);
+    list.push(hwnd);
+    windows::Win32::Foundation::BOOL(1)
+}
+
+fn rebuild_dashboard(hwnd: HWND) {
+    // Preserve the Try-it text across Home rebuilds.
+    let try_text = unsafe {
+        GetDlgItem(hwnd, ID_D_TRY as i32)
+            .map(|e| get_text(e, 65_536))
+            .unwrap_or_default()
+    };
+    unsafe {
+        let mut children: Vec<HWND> = Vec::new();
+        let _ = EnumChildWindows(
+            hwnd,
+            Some(enum_children_cb),
+            LPARAM(&mut children as *mut _ as isize),
+        );
+        for child in children {
+            let _ = DestroyWindow(child);
+        }
+    }
+    DASH_SELECTED.lock().unwrap().clear();
+    DASH_PRIMARY.lock().unwrap().clear();
+    DASH_MUTED.lock().unwrap().clear();
+    let page = DASH_PAGE.load(Ordering::SeqCst);
+    // Sidebar nav.
+    for (i, label) in DASH_PAGES.iter().enumerate() {
+        let id = ID_NAV_BASE + i;
+        if i as u8 == page {
+            DASH_SELECTED.lock().unwrap().push(id);
+        }
+        make_child_ex(
+            hwnd, "BUTTON", label,
+            WINDOW_STYLE(BS_OWNERDRAW as u32),
+            16, 120 + i as i32 * 48, 184, 40, id,
+            "Segoe UI Variable Text", 11, if i as u8 == page { 600 } else { 400 },
+        );
+    }
+    match page {
+        0 => build_home(hwnd, &try_text),
+        1 => build_history_page(hwnd),
+        2 => build_dictionary_page(hwnd),
+        3 => build_snippets_page(hwnd),
+        4 => build_shortcuts_page(hwnd),
+        5 => build_settings_page(hwnd),
+        _ => build_about_page(hwnd),
+    }
+    unsafe {
+        let _ = InvalidateRect(hwnd, None, true);
+    }
+}
+
+fn dash_label(hwnd: HWND, text: &str, x: i32, y: i32, w: i32, h: i32, id: usize, muted: bool) -> HWND {
+    if muted && id != 0 {
+        DASH_MUTED.lock().unwrap().push(id);
+    }
+    make_child_ex(
+        hwnd, "STATIC", text, WINDOW_STYLE(0), x, y, w, h, id,
+        "Segoe UI Variable Text", 10, 400,
+    )
+}
+
+fn dash_heading(hwnd: HWND, text: &str, x: i32, y: i32, w: i32) -> HWND {
+    make_child_ex(
+        hwnd, "STATIC", text, WINDOW_STYLE(0), x, y, w, 26, 0,
+        "Segoe UI Variable Display", 12, 600,
+    )
+}
+
+fn dash_btn(hwnd: HWND, id: usize, label: &str, x: i32, y: i32, w: i32, primary: bool, selected: bool) -> HWND {
+    if primary {
+        DASH_PRIMARY.lock().unwrap().push(id);
+    }
+    if selected {
+        DASH_SELECTED.lock().unwrap().push(id);
+    }
+    make_child_ex(
+        hwnd, "BUTTON", label, WINDOW_STYLE(BS_OWNERDRAW as u32),
+        x, y, w, 36, id, "Segoe UI Variable Text", 10, if selected { 600 } else { 400 },
+    )
+}
+
+fn dash_edit(hwnd: HWND, id: usize, text: &str, x: i32, y: i32, w: i32, h: i32, multiline: bool) -> HWND {
+    let style = if multiline {
+        WS_BORDER | WS_VSCROLL | WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32)
+    } else {
+        WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32)
+    };
+    make_child_ex(hwnd, "EDIT", text, style, x, y, w, h, id, "Nirmala UI", 11, 400)
+}
+
+fn dash_list(hwnd: HWND, id: usize, x: i32, y: i32, w: i32, h: i32) -> HWND {
+    make_child_ex(
+        hwnd, "LISTBOX", "",
+        WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32),
+        x, y, w, h, id, "Nirmala UI", 10, 400,
+    )
+}
+
+fn dash_status(hwnd: HWND, text: &str) {
+    unsafe {
+        if let Ok(label) = GetDlgItem(hwnd, ID_D_STATUS as i32) {
+            set_text(label, text);
+        }
+    }
+}
+
+/// Card rectangles (logical coords) painted behind each page's controls.
+fn dash_cards(page: u8) -> Vec<(i32, i32, i32, i32)> {
+    match page {
+        0 => vec![
+            (248, 84, 800, 84),
+            (248, 180, 800, 112),
+            (248, 304, 800, 148),
+            (248, 464, 256, 80),
+            (520, 464, 256, 80),
+            (792, 464, 256, 80),
+            (248, 556, 800, 136),
+        ],
+        4 => vec![(248, 84, 800, 300), (248, 396, 800, 150), (248, 558, 800, 134)],
+        5 => vec![(248, 84, 800, 330), (248, 426, 800, 150), (248, 588, 800, 104)],
+        _ => vec![(248, 84, 800, 608)],
+    }
+}
+
+fn build_home(hwnd: HWND, try_text: &str) {
+    let Some(cfg) = dash_cfg() else { return };
+    let (ready, recording, locked) = {
+        let guard = STATE.lock().unwrap();
+        match guard.as_ref() {
+            Some(s) => (s.ready.clone(), s.recording, s.locked),
+            None => (Vec::new(), false, false),
+        }
+    };
+    let status = if cfg.paused {
+        "⏸ Paused — resume from Shortcuts/Settings or the tray".to_string()
+    } else if recording {
+        if locked { "● Recording (hands-free lock) — press the shortcut again to finish".into() }
+        else { "● Recording… release to insert".into() }
+    } else if ready.is_empty() {
+        "◌ Loading model…".into()
+    } else {
+        format!("● Ready — {} loaded · fully offline", ready.join(" + "))
+    };
+    dash_heading(hwnd, &status, 272, 98, 752);
+    dash_label(
+        hwnd,
+        &format!(
+            "Hold {} and speak · double-tap = hands-free · Esc = cancel · {} = History · {} = undo · {} = pause",
+            chord_label(&cfg),
+            vks_label(&cfg.history_shortcut_vks),
+            vks_label(&cfg.undo_shortcut_vks),
+            vks_label(&cfg.pause_shortcut_vks),
+        ),
+        272, 128, 752, 36, 0, true,
+    );
+    // Selectors.
+    dash_label(hwnd, "Language", 272, 194, 110, 22, 0, true);
+    let lang_sel = match cfg.language.as_str() { "en" => 1, "auto" => 2, _ => 0 };
+    for (i, label) in ["සිංහල", "English", "Auto 🌐"].iter().enumerate() {
+        dash_btn(hwnd, ID_D_LANG_BASE + i, label, 380 + i as i32 * 118, 188, 110, false, i == lang_sel);
+    }
+    dash_label(hwnd, "Cleanup", 272, 238, 110, 22, 0, true);
+    let mode_sel = match cfg.cleanup_mode.as_str() { "raw" => 0, "clean" => 1, _ => 2 };
+    for (i, label) in ["Raw", "Clean", "Meaning ✦"].iter().enumerate() {
+        dash_btn(hwnd, ID_D_MODE_BASE + i, label, 380 + i as i32 * 118, 232, 110, false, i == mode_sel);
+    }
+    // Try-it box.
+    dash_heading(hwnd, "Try dictation", 272, 316, 300);
+    dash_label(hwnd, "", 620, 318, 404, 22, ID_D_MIC_LEVEL, true);
+    dash_edit(hwnd, ID_D_TRY, try_text, 272, 346, 640, 92, true);
+    dash_btn(hwnd, ID_D_MIC_TEST, "🎤 Test mic", 924, 346, 100, false, false);
+    // Stats cards.
+    let hist = config::load_history();
+    let words: usize = hist.iter().map(|h| h.words).sum();
+    let saved_min = words as f64 / 40.0;
+    for (i, (value, label)) in [
+        (format!("{words}"), "words dictated"),
+        (format!("{}", hist.len()), "dictations"),
+        (format!("{saved_min:.0} min"), "typing time saved"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let x = 272 + i as i32 * 272;
+        make_child_ex(hwnd, "STATIC", value, WINDOW_STYLE(0), x, 476, 208, 36, 0,
+            "Segoe UI Variable Display", 20, 700);
+        dash_label(hwnd, label, x, 514, 208, 20, 0, true);
+    }
+    // Recent history preview.
+    dash_heading(hwnd, "Recent", 272, 568, 200);
+    let list = dash_list(hwnd, ID_D_RECENT, 272, 596, 752, 84);
+    unsafe {
+        for entry in hist.iter().rev().take(5) {
+            let preview: String = entry.text.replace('\n', " ").chars().take(80).collect();
+            let label = format!("{} · {}  {}", fmt_time(entry.at_unix), entry.lang, preview);
+            SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(wide(&label).as_ptr() as isize));
+        }
+        if hist.is_empty() {
+            SendMessageW(list, LB_ADDSTRING, WPARAM(0),
+                LPARAM(wide("No dictations yet — hold your shortcut and speak.").as_ptr() as isize));
+        }
+    }
+    let out_sel = if cfg.output_mode == "singlish" { 1 } else { 0 };
+    dash_label(hwnd, "Output script", 748, 194, 276, 22, 0, true);
+    dash_btn(hwnd, ID_D_OUT_BASE, "සිංහල script", 748, 232, 134, false, out_sel == 0);
+    dash_btn(hwnd, ID_D_OUT_BASE + 1, "Singlish", 890, 232, 134, false, out_sel == 1);
+}
+
+fn build_history_page(hwnd: HWND) {
+    dash_label(hwnd, "Search", 272, 100, 70, 22, 0, true);
+    dash_edit(hwnd, ID_D_HIST_SEARCH, "", 348, 96, 676, 30, false);
+    dash_list(hwnd, ID_D_HIST_LIST, 272, 138, 752, 240);
+    dash_edit(hwnd, ID_D_HIST_DETAIL, "", 272, 390, 752, 190, true);
+    for (i, label) in ["Copy", "Re-insert", "Save edit (learn)", "Delete", "Export .txt"]
+        .iter()
+        .enumerate()
+    {
+        dash_btn(hwnd, ID_D_HIST_BASE + i, label, 272 + i as i32 * 154, 592, 146, i == 0, false);
+    }
+    dash_label(hwnd, "Edit the text and Save edit — TinyDictation learns the correction. Audio is never stored.",
+        272, 640, 752, 22, 0, true);
+    dash_label(hwnd, "", 272, 664, 752, 22, ID_D_STATUS, true);
+    refresh_dash_history(hwnd);
+}
+
+fn dash_history_selected(hwnd: HWND) -> Option<usize> {
+    unsafe {
+        let list = GetDlgItem(hwnd, ID_D_HIST_LIST as i32).ok()?;
+        let sel = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+        if sel < 0 {
+            return None;
+        }
+        DASH_HIST_FILTERED.lock().unwrap().get(sel as usize).copied()
+    }
+}
+
+fn refresh_dash_history(hwnd: HWND) {
+    unsafe {
+        let Ok(list) = GetDlgItem(hwnd, ID_D_HIST_LIST as i32) else { return };
+        let query = GetDlgItem(hwnd, ID_D_HIST_SEARCH as i32)
+            .map(|e| get_text(e, 256).to_lowercase())
+            .unwrap_or_default();
+        let hist = config::load_history();
+        SendMessageW(list, LB_RESETCONTENT, WPARAM(0), LPARAM(0));
+        let mut filtered = Vec::new();
+        for (i, entry) in hist.iter().enumerate().rev() {
+            if !query.is_empty()
+                && !entry.text.to_lowercase().contains(&query)
+                && !entry.app.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            let preview: String = entry.text.replace('\n', " ").chars().take(72).collect();
+            let label = format!(
+                "{} · {} · {} · {}w{}  {}",
+                fmt_time(entry.at_unix),
+                entry.lang,
+                if entry.app.is_empty() { "—" } else { &entry.app },
+                entry.words,
+                if entry.recovered { " · recovered" } else { "" },
+                preview
+            );
+            SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(wide(&label).as_ptr() as isize));
+            filtered.push(i);
+        }
+        *DASH_HIST_FILTERED.lock().unwrap() = filtered;
+        if !DASH_HIST_FILTERED.lock().unwrap().is_empty() {
+            SendMessageW(list, LB_SETCURSEL, WPARAM(0), LPARAM(0));
+            show_dash_history_detail(hwnd);
+        } else if let Ok(detail) = GetDlgItem(hwnd, ID_D_HIST_DETAIL as i32) {
+            set_text(detail, "No dictations yet. Hold your shortcut and speak — everything lands here.");
+        }
+    }
+}
+
+fn show_dash_history_detail(hwnd: HWND) {
+    if let Some(idx) = dash_history_selected(hwnd) {
+        let hist = config::load_history();
+        if let Some(entry) = hist.get(idx) {
+            unsafe {
+                if let Ok(detail) = GetDlgItem(hwnd, ID_D_HIST_DETAIL as i32) {
+                    set_text(detail, &entry.text);
+                }
+            }
+        }
+    }
+}
+
+fn build_dictionary_page(hwnd: HWND) {
+    let Some(cfg) = dash_cfg() else { return };
+    dash_heading(hwnd, "Corrections — heard → meant", 272, 98, 460);
+    dash_heading(hwnd, "Vocabulary", 764, 98, 260);
+    let list = dash_list(hwnd, ID_D_LIST, 272, 130, 460, 330);
+    let vocab = dash_list(hwnd, ID_D_VOCAB_LIST, 764, 130, 260, 330);
+    let mut keys = Vec::new();
+    unsafe {
+        for (heard, meant) in &cfg.dictionary {
+            let label = format!("{heard}  →  {meant}");
+            SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(wide(&label).as_ptr() as isize));
+            keys.push(heard.clone());
+        }
+        for word in &cfg.vocabulary {
+            SendMessageW(vocab, LB_ADDSTRING, WPARAM(0), LPARAM(wide(word).as_ptr() as isize));
+        }
+    }
+    *DASH_KEYS.lock().unwrap() = keys;
+    dash_label(hwnd, "Heard", 272, 476, 220, 20, 0, true);
+    dash_label(hwnd, "Meant", 504, 476, 228, 20, 0, true);
+    dash_edit(hwnd, ID_D_EDIT_A, "", 272, 498, 220, 32, false);
+    dash_edit(hwnd, ID_D_EDIT_B, "", 504, 498, 228, 32, false);
+    dash_btn(hwnd, ID_D_ADD, "Add / update correction", 272, 542, 220, true, false);
+    dash_btn(hwnd, ID_D_DELETE, "Delete selected", 504, 542, 228, false, false);
+    dash_label(hwnd, "Word / name to recognise", 764, 476, 260, 20, 0, true);
+    dash_edit(hwnd, ID_D_VOCAB_EDIT, "", 764, 498, 260, 32, false);
+    dash_btn(hwnd, ID_D_VOCAB_ADD, "Add word", 764, 542, 126, true, false);
+    dash_btn(hwnd, ID_D_VOCAB_DELETE, "Delete", 898, 542, 126, false, false);
+    dash_label(hwnd, "", 272, 592, 752, 44, ID_D_STATUS, true);
+}
+
+fn build_snippets_page(hwnd: HWND) {
+    let Some(cfg) = dash_cfg() else { return };
+    dash_heading(hwnd, "Snippets — say the trigger, get the expansion", 272, 98, 752);
+    let list = dash_list(hwnd, ID_D_LIST, 272, 130, 752, 330);
+    let mut keys = Vec::new();
+    unsafe {
+        for (trigger, expansion) in &cfg.snippets {
+            let label = format!("“{trigger}”  →  {expansion}");
+            SendMessageW(list, LB_ADDSTRING, WPARAM(0), LPARAM(wide(&label).as_ptr() as isize));
+            keys.push(trigger.clone());
+        }
+    }
+    *DASH_KEYS.lock().unwrap() = keys;
+    dash_label(hwnd, "Trigger phrase (what you say)", 272, 476, 360, 20, 0, true);
+    dash_label(hwnd, "Expansion (what gets typed)", 644, 476, 380, 20, 0, true);
+    dash_edit(hwnd, ID_D_EDIT_A, "", 272, 498, 360, 32, false);
+    dash_edit(hwnd, ID_D_EDIT_B, "", 644, 498, 380, 32, false);
+    dash_btn(hwnd, ID_D_ADD, "Add / update snippet", 272, 542, 220, true, false);
+    dash_btn(hwnd, ID_D_DELETE, "Delete selected", 504, 542, 228, false, false);
+    dash_label(hwnd, "", 272, 592, 752, 44, ID_D_STATUS, true);
+}
+
+fn shortcut_conflict_warnings(cfg: &config::Config) -> Vec<String> {
+    hook_logic::chord_conflicts(&[
+        ("Hold-to-talk", hook_logic::preset_vks(preset_id(&cfg.shortcut_preset), cfg.fn_vk, &cfg.custom_shortcut_vks)),
+        ("History", cfg.history_shortcut_vks.clone()),
+        ("Undo", cfg.undo_shortcut_vks.clone()),
+        ("Pause", cfg.pause_shortcut_vks.clone()),
+    ])
+}
+
+fn build_shortcuts_page(hwnd: HWND) {
+    let Some(cfg) = dash_cfg() else { return };
+    dash_heading(hwnd, "Hold-to-talk", 272, 98, 300);
+    dash_label(hwnd, &chord_label(&cfg), 580, 98, 280, 26, 0, false);
+    dash_btn(hwnd, ID_D_CHANGE_BASE, "Change…", 872, 92, 152, true, false);
+    let presets = ["ctrl_win", "ctrl_fn", "right_ctrl", "capslock", "ctrl_alt", "custom"];
+    for (i, preset) in presets.iter().enumerate() {
+        dash_btn(
+            hwnd, ID_D_PRESET_BASE + i, preset_label(preset),
+            272 + (i % 3) as i32 * 256, 136 + (i / 3) as i32 * 48, 248,
+            false, cfg.shortcut_preset == *preset,
+        );
+    }
+    dash_label(
+        hwnd,
+        "Double-tap the shortcut for hands-free lock (press again to finish). Esc cancels a recording. \
+         Plain typing keys are never swallowed; only the chord keys that would trigger OS actions are, \
+         and always as a matched down/up pair.",
+        272, 240, 752, 66, 0, true,
+    );
+    dash_btn(hwnd, ID_D_TEST_FN, "Test Fn key…", 272, 314, 220, false, false);
+    dash_label(
+        hwnd,
+        if cfg.fn_vk == 0 {
+            "Fn not detected yet — many laptop Fn keys never reach Windows. Test it here."
+        } else {
+            "Fn key detected — Ctrl+Fn preset is available."
+        },
+        504, 322, 520, 22, 0, true,
+    );
+    // Helper chords.
+    dash_heading(hwnd, "Helper shortcuts", 272, 410, 300);
+    let rows = [
+        ("History", vks_label(&cfg.history_shortcut_vks)),
+        ("Undo last dictation", vks_label(&cfg.undo_shortcut_vks)),
+        ("Pause / resume", vks_label(&cfg.pause_shortcut_vks)),
+    ];
+    for (i, (name, chord)) in rows.iter().enumerate() {
+        let y = 444 + i as i32 * 44;
+        dash_label(hwnd, name, 272, y + 6, 280, 22, 0, false);
+        dash_label(hwnd, chord, 580, y + 6, 280, 22, 0, true);
+        dash_btn(hwnd, ID_D_CHANGE_BASE + 1 + i, "Change…", 872, y, 152, false, false);
+    }
+    // Safety + conflicts + reset.
+    dash_heading(hwnd, "Safety", 272, 572, 200);
+    let warnings = shortcut_conflict_warnings(&cfg);
+    let safety = if warnings.is_empty() {
+        "Panic: Ctrl+Alt+Shift+Esc instantly disables the keyboard hook and releases all modifiers. \
+         Recorder times out after 10 s (Esc aborts). No conflicts detected."
+            .to_string()
+    } else {
+        format!("⚠ {}", warnings.join("  "))
+    };
+    dash_label(hwnd, &safety, 272, 602, 560, 66, 0, warnings.is_empty());
+    dash_btn(hwnd, ID_D_RESET_KEYS, "Reset defaults", 872, 602, 152, false, false);
+    dash_label(hwnd, "", 272, 668, 752, 22, ID_D_STATUS, true);
+}
+
+fn build_settings_page(hwnd: HWND) {
+    let Some(cfg) = dash_cfg() else { return };
+    dash_heading(hwnd, "Behaviour", 272, 98, 300);
+    for (i, (key, label)) in CHECKBOXES.iter().enumerate() {
+        let chk = make_child_ex(
+            hwnd, "BUTTON", label, WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+            272 + (i % 2) as i32 * 384, 132 + (i / 2) as i32 * 40, 376, 30,
+            ID_D_CHK_BASE + i, "Segoe UI Variable Text", 10, 400,
+        );
+        unsafe {
+            SendMessageW(chk, BM_SETCHECK, WPARAM(if checkbox_value(&cfg, key) { 1 } else { 0 }), LPARAM(0));
+        }
+    }
+    dash_heading(hwnd, "Microphone & models", 272, 440, 400);
+    dash_label(hwnd, "Microphone", 272, 478, 120, 22, 0, true);
+    let combo = make_child_ex(
+        hwnd, "COMBOBOX", "", WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+        400, 472, 624, 220, ID_D_MIC_COMBO, "Segoe UI Variable Text", 10, 400,
+    );
+    unsafe {
+        SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(wide("Default microphone").as_ptr() as isize));
+        let devices = audio::list_input_devices();
+        for name in &devices {
+            SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(wide(name).as_ptr() as isize));
+        }
+        let sel = devices.iter().position(|d| d == &cfg.mic_device).map(|i| i + 1).unwrap_or(0);
+        SendMessageW(combo, CB_SETCURSEL, WPARAM(sel), LPARAM(0));
+    }
+    dash_label(hwnd, "Preload at startup", 272, 522, 180, 22, 0, true);
+    dash_btn(hwnd, ID_D_PRELOAD, &format!("Preload: {} (cycle)", cfg.preload), 460, 516, 220, false, false);
+    dash_label(hwnd, "takes effect on next start", 692, 522, 332, 22, 0, true);
+    for (i, label) in ["Transcribe file…", "Backup settings", "Restore backup", "Export history", "Config JSON", "Onboarding"]
+        .iter()
+        .enumerate()
+    {
+        dash_btn(hwnd, ID_D_ACT_BASE + i, label, 272 + (i % 3) as i32 * 256, 600 + (i / 3) as i32 * 44, 248, false, false);
+    }
+    dash_label(hwnd, "", 272, 560, 752, 22, ID_D_STATUS, true);
+}
+
+fn build_about_page(hwnd: HWND) {
+    dash_heading(hwnd, "TinyDictation 0.4.0", 272, 98, 752);
+    dash_label(
+        hwnd,
+        "Fully offline voice dictation for සිංහල + English. No cloud, no account, no telemetry; audio is never stored.",
+        272, 130, 752, 44, 0, true,
+    );
+    let notices = ["THIRD_PARTY_NOTICES.md", "docs/THIRD_PARTY_NOTICES.md", "NOTICE", "docs/NOTICE.md"]
+        .iter()
+        .find_map(|rel| std::fs::read_to_string(config::base_dir().join(rel)).ok());
+    let text = match notices {
+        Some(n) => format!(
+            "TinyDictation is open source under the Apache License 2.0.\n\
+             Speech recognition: TinyASR (Telegram), Apache-2.0.\n\n{n}"
+        ),
+        None => "TinyDictation is open source under the Apache License 2.0.\n\
+                 Speech recognition: TinyASR (Telegram), Apache-2.0.\n\n\
+                 Third-party notices will be listed here (THIRD_PARTY_NOTICES.md)."
+            .to_string(),
+    };
+    let edit = dash_edit(hwnd, ID_D_HIST_DETAIL, &text, 272, 184, 752, 470, true);
+    unsafe {
+        SendMessageW(edit, 0x00CF /* EM_SETREADONLY */, WPARAM(1), LPARAM(0));
+    }
+}
+
+unsafe fn dash_paint(hwnd: HWND) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rect = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rect);
+    let bg = CreateSolidBrush(COL_BG);
+    FillRect(hdc, &rect, bg);
+    let _ = DeleteObject(HGDIOBJ(bg.0));
+    // Sidebar.
+    let sidebar = RECT { left: 0, top: 0, right: scaled(216), bottom: rect.bottom };
+    let brush = CreateSolidBrush(COL_SIDEBAR);
+    FillRect(hdc, &sidebar, brush);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+    // Logo: accent rounded square with white sound bars.
+    let logo_brush = CreateSolidBrush(COL_ACCENT_DARK);
+    let pen = CreatePen(PS_SOLID, 1, COL_ACCENT_DARK);
+    let old_brush = SelectObject(hdc, HGDIOBJ(logo_brush.0));
+    let old_pen = SelectObject(hdc, HGDIOBJ(pen.0));
+    let _ = RoundRect(hdc, scaled(20), scaled(24), scaled(64), scaled(68), scaled(12), scaled(12));
+    let white = CreateSolidBrush(COLORREF(0x00ffffff));
+    SelectObject(hdc, HGDIOBJ(white.0));
+    for (i, h) in [10, 20, 28, 20, 10].iter().enumerate() {
+        let x = scaled(28 + i as i32 * 6);
+        let mid = scaled(46);
+        let bar = RECT { left: x, top: mid - scaled(*h) / 2, right: x + scaled(3), bottom: mid + scaled(*h) / 2 };
+        FillRect(hdc, &bar, white);
+    }
+    let _ = DeleteObject(HGDIOBJ(white.0));
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+    let _ = DeleteObject(HGDIOBJ(logo_brush.0));
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+    // Sidebar title + page header.
+    SetBkMode(hdc, TRANSPARENT);
+    let title_font = make_font("Segoe UI Variable Display", 16, 700);
+    let old_font = SelectObject(hdc, HGDIOBJ(title_font.0));
+    SetTextColor(hdc, COL_TEXT);
+    let title: Vec<u16> = "TinyDictation".encode_utf16().collect();
+    let _ = TextOutW(hdc, scaled(76), scaled(30), &title);
+    let sub_font = make_font("Segoe UI Variable Text", 9, 400);
+    SelectObject(hdc, HGDIOBJ(sub_font.0));
+    SetTextColor(hdc, COL_MUTED);
+    let sub: Vec<u16> = "offline · සිංහල + English".encode_utf16().collect();
+    let _ = TextOutW(hdc, scaled(76), scaled(56), &sub);
+    let page = DASH_PAGE.load(Ordering::SeqCst);
+    let head_font = make_font("Segoe UI Variable Display", 20, 700);
+    SelectObject(hdc, HGDIOBJ(head_font.0));
+    SetTextColor(hdc, COL_TEXT);
+    let head: Vec<u16> = DASH_PAGES[page as usize].encode_utf16().collect();
+    let _ = TextOutW(hdc, scaled(248), scaled(28), &head);
+    // Cards.
+    for (x, y, w, h) in dash_cards(page) {
+        let card_brush = CreateSolidBrush(COL_CARD);
+        let card_pen = CreatePen(PS_SOLID, 1, COL_BORDER);
+        let ob = SelectObject(hdc, HGDIOBJ(card_brush.0));
+        let op = SelectObject(hdc, HGDIOBJ(card_pen.0));
+        let _ = RoundRect(
+            hdc, scaled(x), scaled(y), scaled(x + w), scaled(y + h), scaled(16), scaled(16),
+        );
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        let _ = DeleteObject(HGDIOBJ(card_brush.0));
+        let _ = DeleteObject(HGDIOBJ(card_pen.0));
+    }
+    SelectObject(hdc, old_font);
+    let _ = DeleteObject(HGDIOBJ(title_font.0));
+    let _ = DeleteObject(HGDIOBJ(sub_font.0));
+    let _ = DeleteObject(HGDIOBJ(head_font.0));
+    let _ = EndPaint(hwnd, &ps);
+}
+
+unsafe fn dash_draw_button(dis: &DRAWITEMSTRUCT) {
+    let id = dis.CtlID as usize;
+    let selected = DASH_SELECTED.lock().unwrap().contains(&id);
+    let primary = DASH_PRIMARY.lock().unwrap().contains(&id);
+    let hot = DASH_HOT.load(Ordering::SeqCst) as usize == id;
+    let pressed = dis.itemState.0 & ODS_SELECTED.0 != 0;
+    let (fill, text_color) = if selected || primary {
+        (COL_ACCENT_DARK, COL_TEXT)
+    } else if hot || pressed {
+        (COL_CARD_HOVER, COL_TEXT)
+    } else if id >= ID_NAV_BASE && id < ID_NAV_BASE + 7 {
+        (COL_SIDEBAR, COL_MUTED)
+    } else {
+        (COL_CARD, COL_TEXT)
+    };
+    let brush = CreateSolidBrush(fill);
+    let pen = CreatePen(PS_SOLID, 1, if selected || primary { COL_ACCENT } else { COL_BORDER });
+    let ob = SelectObject(dis.hDC, HGDIOBJ(brush.0));
+    let op = SelectObject(dis.hDC, HGDIOBJ(pen.0));
+    let r = dis.rcItem;
+    let _ = RoundRect(dis.hDC, r.left, r.top, r.right, r.bottom, scaled(10), scaled(10));
+    SelectObject(dis.hDC, ob);
+    SelectObject(dis.hDC, op);
+    let _ = DeleteObject(HGDIOBJ(brush.0));
+    let _ = DeleteObject(HGDIOBJ(pen.0));
+    // Accent bar for the active nav item.
+    if selected && id >= ID_NAV_BASE && id < ID_NAV_BASE + 7 {
+        let bar_brush = CreateSolidBrush(COL_ACCENT);
+        let bar = RECT { left: r.left + scaled(2), top: r.top + scaled(8), right: r.left + scaled(5), bottom: r.bottom - scaled(8) };
+        FillRect(dis.hDC, &bar, bar_brush);
+        let _ = DeleteObject(HGDIOBJ(bar_brush.0));
+    }
+    let mut buf = [0u16; 128];
+    let n = GetWindowTextW(dis.hwndItem, &mut buf);
+    let font = SendMessageW(dis.hwndItem, WM_GETFONT, WPARAM(0), LPARAM(0)).0;
+    let old_font = if font != 0 {
+        SelectObject(dis.hDC, HGDIOBJ(font as *mut _))
+    } else {
+        HGDIOBJ::default()
+    };
+    SetBkMode(dis.hDC, TRANSPARENT);
+    SetTextColor(dis.hDC, text_color);
+    let mut text_rect = r;
+    if id >= ID_NAV_BASE && id < ID_NAV_BASE + 7 {
+        text_rect.left += scaled(16);
+        let _ = DrawTextW(dis.hDC, &mut buf[..n.max(0) as usize], &mut text_rect,
+            DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+    } else {
+        let _ = DrawTextW(dis.hDC, &mut buf[..n.max(0) as usize], &mut text_rect,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+    }
+    if font != 0 {
+        SelectObject(dis.hDC, old_font);
+    }
+}
+
+fn dash_capture_update(hwnd: HWND, aborted: bool) {
+    if aborted {
+        dash_status(hwnd, "Shortcut recording cancelled (Esc or 10 s timeout). Nothing changed.");
+        return;
+    }
+    let mode = CAPTURE_MODE.load(Ordering::SeqCst);
+    let captured = CAPTURED.lock().unwrap().clone();
+    let desc = captured
+        .iter()
+        .map(|(vk, scan, down)| {
+            format!("{} vk=0x{vk:02X} scan=0x{scan:02X} {}", vk_name(*vk), if *down { "↓" } else { "↑" })
+        })
+        .collect::<Vec<_>>()
+        .join("  ");
+    if mode == 2 {
+        let candidate = captured
+            .iter()
+            .find(|(vk, _, down)| {
+                *down && ![0x11, 0xA2, 0xA3, 0x12, 0xA4, 0xA5, 0x10, 0xA0, 0xA1, 0x5B, 0x5C].contains(vk)
+            })
+            .map(|(vk, _, _)| *vk);
+        match candidate {
+            Some(vk) => {
+                with_cfg(|cfg| {
+                    cfg.fn_vk = vk;
+                    cfg.shortcut_preset = "ctrl_fn".into();
+                });
+                end_capture("fn detected");
+                rebuild_dashboard(hwnd);
+                dash_status(hwnd, &format!("✓ Fn reaches Windows as {} (0x{vk:02X}) — Ctrl+Fn is now your shortcut.", vk_name(vk)));
+            }
+            None => dash_status(
+                hwnd,
+                &format!("Fn test — keys seen: {desc}  → press Fn alone, then Ctrl+Fn. If nothing appears, Fn is firmware-only on this laptop. (Esc / 10 s to stop)"),
+            ),
+        }
+        return;
+    }
+    if mode != 1 {
+        return;
+    }
+    // Chord = largest set of keys held together; finish on all-release.
+    let mut held: Vec<u32> = Vec::new();
+    let mut chord: Vec<u32> = Vec::new();
+    for (vk, _, down) in &captured {
+        if *down {
+            if !held.contains(vk) {
+                held.push(*vk);
+            }
+            if held.len() > chord.len() {
+                chord = held.clone();
+            }
+        } else {
+            held.retain(|v| v != vk);
+        }
+    }
+    if !held.is_empty() || chord.is_empty() {
+        dash_status(hwnd, &format!("Recording… hold the chord, then release all keys. Seen: {desc}"));
+        return;
+    }
+    let normalized: Vec<u32> = chord.iter().map(|v| normalize_vk(*v)).collect();
+    let target = CAPTURE_TARGET.load(Ordering::SeqCst);
+    let has_modifier = normalized.iter().any(|v| hook_logic::is_modifier(*v));
+    let valid = if target == 0 {
+        normalized.len() >= 2 || (normalized.len() == 1 && has_modifier)
+    } else {
+        normalized.len() >= 2 && has_modifier && normalized.iter().any(|v| !hook_logic::is_modifier(*v))
+    };
+    end_capture("shortcut recorded");
+    if !valid {
+        rebuild_dashboard(hwnd);
+        dash_status(hwnd, "⚠ That chord is not safe (helper shortcuts need a modifier + a key; hold-to-talk needs 2 keys or one modifier). Nothing changed.");
+        return;
+    }
+    with_cfg(|cfg| match target {
+        1 => cfg.history_shortcut_vks = normalized.clone(),
+        2 => cfg.undo_shortcut_vks = normalized.clone(),
+        3 => cfg.pause_shortcut_vks = normalized.clone(),
+        _ => {
+            cfg.custom_shortcut_vks = normalized.clone();
+            cfg.shortcut_preset = "custom".into();
+        }
+    });
+    rebuild_dashboard(hwnd);
+    let warnings = dash_cfg().map(|c| shortcut_conflict_warnings(&c)).unwrap_or_default();
+    dash_status(
+        hwnd,
+        &format!(
+            "✓ Shortcut saved: {}{}",
+            vks_label(&normalized),
+            if warnings.is_empty() { String::new() } else { format!("  ⚠ {}", warnings.join(" ")) }
+        ),
+    );
+}
+
+unsafe extern "system" fn dashboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            dash_paint(hwnd);
+            LRESULT(0)
+        }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_DRAWITEM => {
+            let dis = &*(lparam.0 as *const DRAWITEMSTRUCT);
+            dash_draw_button(dis);
+            LRESULT(1)
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            let id = GetDlgCtrlID(HWND(lparam.0 as *mut _)) as usize;
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(
+                hdc,
+                if DASH_MUTED.lock().unwrap().contains(&id) { COL_MUTED } else { COL_TEXT },
+            );
+            LRESULT(GetStockObject(NULL_BRUSH).0 as isize)
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COL_TEXT);
+            // Leak one brush per call would grow; use a cached static.
+            static EDIT_BRUSH: AtomicIsize = AtomicIsize::new(0);
+            let mut brush = EDIT_BRUSH.load(Ordering::SeqCst);
+            if brush == 0 {
+                brush = CreateSolidBrush(COLORREF(0x00241b14)).0 as isize; // #141b24
+                EDIT_BRUSH.store(brush, Ordering::SeqCst);
+            }
+            LRESULT(brush)
+        }
+        WM_TIMER if wparam.0 == TIMER_DASH => {
+            // Hover tracking for owner-drawn buttons.
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let over = WindowFromPoint(pt);
+            let hot = if over.0.is_null() { 0 } else { GetDlgCtrlID(over).max(0) as u32 };
+            let prev = DASH_HOT.swap(hot, Ordering::SeqCst);
+            if prev != hot {
+                for id in [prev, hot] {
+                    if id != 0 {
+                        if let Ok(btn) = GetDlgItem(hwnd, id as i32) {
+                            let _ = InvalidateRect(btn, None, false);
+                        }
+                    }
+                }
+            }
+            // Live mic level on Home.
+            if DASH_PAGE.load(Ordering::SeqCst) == 0 {
+                if let Ok(label) = GetDlgItem(hwnd, ID_D_MIC_LEVEL as i32) {
+                    let level = STATE
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .and_then(|s| s.levels.back().copied())
+                        .unwrap_or(0.0);
+                    let filled = (level.clamp(0.0, 1.0) * 10.0).round() as usize;
+                    let bars: String = (0..10).map(|i| if i < filled { '▮' } else { '▯' }).collect();
+                    set_text(label, &format!("Mic level {bars} {:.0}%", level * 100.0));
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURE_UPDATE => {
+            dash_capture_update(hwnd, wparam.0 == usize::MAX);
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xffff;
+            let notify = (wparam.0 >> 16) & 0xffff;
+            dash_command(hwnd, id, notify);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // Close minimises to tray; the app keeps dictating.
+            end_capture("dashboard closed");
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            DASH_HWND.store(0, Ordering::SeqCst);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn dash_command(hwnd: HWND, id: usize, notify: usize) {
+    let page = DASH_PAGE.load(Ordering::SeqCst);
+    unsafe {
+        match id {
+            x if (ID_NAV_BASE..ID_NAV_BASE + 7).contains(&x) => {
+                end_capture("page change");
+                DASH_PAGE.store((x - ID_NAV_BASE) as u8, Ordering::SeqCst);
+                rebuild_dashboard(hwnd);
+            }
+            x if (ID_D_LANG_BASE..ID_D_LANG_BASE + 3).contains(&x) => {
+                let lang = ["si", "en", "auto"][x - ID_D_LANG_BASE];
+                with_cfg(|cfg| {
+                    cfg.language = lang.to_string();
+                    cfg.auto_language = lang == "auto";
+                });
+                rebuild_dashboard(hwnd);
+            }
+            x if (ID_D_MODE_BASE..ID_D_MODE_BASE + 3).contains(&x) => {
+                let mode = ["raw", "clean", "meaning"][x - ID_D_MODE_BASE];
+                with_cfg(|cfg| cfg.cleanup_mode = mode.to_string());
+                rebuild_dashboard(hwnd);
+            }
+            x if (ID_D_OUT_BASE..ID_D_OUT_BASE + 2).contains(&x) => {
+                let out = ["native", "singlish"][x - ID_D_OUT_BASE];
+                with_cfg(|cfg| cfg.output_mode = out.to_string());
+                rebuild_dashboard(hwnd);
+            }
+            ID_D_MIC_TEST => {
+                dash_status(hwnd, "Listening… say something");
+                let (gain, whisper, device) = STATE
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|s| (s.cfg.mic_gain, s.cfg.whisper_mode, s.cfg.mic_device.clone()))
+                    .unwrap_or((1.0, false, String::new()));
+                std::thread::spawn(move || {
+                    let msg = match audio::start(gain, whisper, &device) {
+                        Ok(mic) => {
+                            let mut peak = 0f32;
+                            let until = Instant::now() + Duration::from_secs(2);
+                            while Instant::now() < until {
+                                while let Ok(level) = mic.level_rx.try_recv() {
+                                    peak = peak.max(level);
+                                }
+                                std::thread::sleep(Duration::from_millis(30));
+                            }
+                            if peak > 0.02 {
+                                format!("✓ Mic works (peak {:.0}%).", peak * 100.0)
+                            } else {
+                                "⚠ Very quiet — check the mic / enable Whisper mode.".into()
+                            }
+                        }
+                        Err(e) => format!("⚠ {e}"),
+                    };
+                    let dash = DASH_HWND.load(Ordering::SeqCst);
+                    if dash != 0 {
+                        if let Ok(label) = GetDlgItem(HWND(dash as *mut _), ID_D_MIC_LEVEL as i32) {
+                            set_text(label, &msg);
+                        }
+                    }
+                });
+            }
+            ID_D_RECENT if notify == LBN_DBLCLK as usize => {
+                DASH_PAGE.store(1, Ordering::SeqCst);
+                rebuild_dashboard(hwnd);
+            }
+            // History page.
+            ID_D_HIST_LIST if notify == LBN_SELCHANGE as usize => show_dash_history_detail(hwnd),
+            ID_D_HIST_SEARCH if notify == EN_CHANGE as usize => refresh_dash_history(hwnd),
+            x if (ID_D_HIST_BASE..ID_D_HIST_BASE + 5).contains(&x) => {
+                match x - ID_D_HIST_BASE {
+                    0 => {
+                        if let Ok(detail) = GetDlgItem(hwnd, ID_D_HIST_DETAIL as i32) {
+                            let _ = insert::copy_to_clipboard(&get_text(detail, 65_536));
+                            dash_status(hwnd, "Copied to clipboard.");
+                        }
+                    }
+                    1 => {
+                        if let Ok(detail) = GetDlgItem(hwnd, ID_D_HIST_DETAIL as i32) {
+                            let text = get_text(detail, 65_536);
+                            let prev = PREV_FOREGROUND.load(Ordering::SeqCst);
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(200));
+                                unsafe {
+                                    if prev != 0 {
+                                        let _ = SetForegroundWindow(HWND(prev as *mut _));
+                                        std::thread::sleep(Duration::from_millis(150));
+                                    }
+                                }
+                                let method = STATE.lock().unwrap().as_ref()
+                                    .map(|s| s.cfg.insert_method.clone())
+                                    .unwrap_or_else(|| "paste".into());
+                                let _ = insert::insert_text(&text, &method);
+                            });
+                        }
+                    }
+                    2 => {
+                        if let (Some(idx), Ok(detail)) =
+                            (dash_history_selected(hwnd), GetDlgItem(hwnd, ID_D_HIST_DETAIL as i32))
+                        {
+                            let edited = get_text(detail, 65_536);
+                            let hist = config::load_history();
+                            if let Some(entry) = hist.get(idx) {
+                                let learned = learn_from_edit(&entry.text, &edited);
+                                config::update_history_text(idx, &edited);
+                                refresh_dash_history(hwnd);
+                                dash_status(hwnd, &format!("Saved edit{}", if learned > 0 {
+                                    format!(" · learned {learned} correction(s)")
+                                } else { String::new() }));
+                            }
+                        }
+                    }
+                    3 => {
+                        if let Some(idx) = dash_history_selected(hwnd) {
+                            config::remove_history_at(idx);
+                            refresh_dash_history(hwnd);
+                            dash_status(hwnd, "Deleted.");
+                        }
+                    }
+                    _ => {
+                        let path = config::base_dir().join("data").join("history-export.txt");
+                        match config::export_history_txt(&path) {
+                            Ok(()) => open_path(&path),
+                            Err(e) => dash_status(hwnd, &format!("Export failed: {e}")),
+                        }
+                    }
+                }
+            }
+            // Dictionary / Snippets pages.
+            ID_D_LIST if notify == LBN_SELCHANGE as usize => {
+                if let Ok(list) = GetDlgItem(hwnd, ID_D_LIST as i32) {
+                    let sel = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    if sel >= 0 {
+                        if let Some(key) = DASH_KEYS.lock().unwrap().get(sel as usize).cloned() {
+                            if let Some(cfg) = dash_cfg() {
+                                let value = if page == 2 {
+                                    cfg.dictionary.get(&key).cloned().unwrap_or_default()
+                                } else {
+                                    cfg.snippets.get(&key).cloned().unwrap_or_default()
+                                };
+                                if let Ok(a) = GetDlgItem(hwnd, ID_D_EDIT_A as i32) { set_text(a, &key); }
+                                if let Ok(b) = GetDlgItem(hwnd, ID_D_EDIT_B as i32) { set_text(b, &value); }
+                            }
+                        }
+                    }
+                }
+            }
+            ID_D_VOCAB_LIST if notify == LBN_SELCHANGE as usize => {
+                if let Ok(list) = GetDlgItem(hwnd, ID_D_VOCAB_LIST as i32) {
+                    let sel = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    if sel >= 0 {
+                        if let Some(cfg) = dash_cfg() {
+                            if let Some(word) = cfg.vocabulary.get(sel as usize) {
+                                if let Ok(e) = GetDlgItem(hwnd, ID_D_VOCAB_EDIT as i32) {
+                                    set_text(e, word);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ID_D_ADD => {
+                let a = GetDlgItem(hwnd, ID_D_EDIT_A as i32).map(|e| get_text(e, 1024)).unwrap_or_default();
+                let b = GetDlgItem(hwnd, ID_D_EDIT_B as i32).map(|e| get_text(e, 4096)).unwrap_or_default();
+                let (a, b) = (a.trim().to_string(), b.trim().to_string());
+                if a.is_empty() || b.is_empty() {
+                    dash_status(hwnd, "⚠ Fill both boxes first.");
+                } else {
+                    with_cfg(|cfg| {
+                        if page == 2 {
+                            cfg.dictionary.insert(a.clone(), b.clone());
+                            if !cfg.vocabulary.iter().any(|v| v == &b) {
+                                cfg.vocabulary.push(b.clone());
+                            }
+                        } else {
+                            cfg.snippets.insert(a.clone(), b.clone());
+                        }
+                    });
+                    rebuild_dashboard(hwnd);
+                    dash_status(hwnd, &format!("✓ Saved “{a}” → “{b}”."));
+                }
+            }
+            ID_D_DELETE => {
+                if let Ok(list) = GetDlgItem(hwnd, ID_D_LIST as i32) {
+                    let sel = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    if sel >= 0 {
+                        if let Some(key) = DASH_KEYS.lock().unwrap().get(sel as usize).cloned() {
+                            with_cfg(|cfg| {
+                                if page == 2 { cfg.dictionary.remove(&key); }
+                                else { cfg.snippets.remove(&key); }
+                            });
+                            rebuild_dashboard(hwnd);
+                            dash_status(hwnd, &format!("Deleted “{key}”."));
+                        }
+                    }
+                }
+            }
+            ID_D_VOCAB_ADD => {
+                let word = GetDlgItem(hwnd, ID_D_VOCAB_EDIT as i32)
+                    .map(|e| get_text(e, 1024)).unwrap_or_default().trim().to_string();
+                if !word.is_empty() {
+                    with_cfg(|cfg| {
+                        if !cfg.vocabulary.iter().any(|v| v == &word) {
+                            cfg.vocabulary.push(word.clone());
+                        }
+                    });
+                    rebuild_dashboard(hwnd);
+                    dash_status(hwnd, &format!("✓ Vocabulary: added “{word}”."));
+                }
+            }
+            ID_D_VOCAB_DELETE => {
+                if let Ok(list) = GetDlgItem(hwnd, ID_D_VOCAB_LIST as i32) {
+                    let sel = SendMessageW(list, LB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                    if sel >= 0 {
+                        with_cfg(|cfg| {
+                            if (sel as usize) < cfg.vocabulary.len() {
+                                cfg.vocabulary.remove(sel as usize);
+                            }
+                        });
+                        rebuild_dashboard(hwnd);
+                        dash_status(hwnd, "Vocabulary word deleted.");
+                    }
+                }
+            }
+            // Shortcuts page.
+            x if (ID_D_PRESET_BASE..ID_D_PRESET_BASE + 6).contains(&x) => {
+                let preset = preset_name((x - ID_D_PRESET_BASE) as u8);
+                with_cfg(|cfg| cfg.shortcut_preset = preset.to_string());
+                rebuild_dashboard(hwnd);
+                dash_status(hwnd, &format!("✓ Hold-to-talk: {}", preset_label(preset)));
+            }
+            x if (ID_D_CHANGE_BASE..ID_D_CHANGE_BASE + 4).contains(&x) => {
+                let target = (x - ID_D_CHANGE_BASE) as u8;
+                start_capture(1, target, hwnd);
+                dash_status(hwnd, "Recording… hold the new chord, then release all keys. Esc aborts; 10 s timeout.");
+            }
+            ID_D_TEST_FN => {
+                if CAPTURE_MODE.load(Ordering::SeqCst) == 2 {
+                    end_capture("fn test stopped");
+                    rebuild_dashboard(hwnd);
+                } else {
+                    start_capture(2, 0, hwnd);
+                    dash_status(hwnd, "Fn test running: press Fn alone, then Ctrl+Fn. Esc or 10 s to stop. (Logged to data/debug.log)");
+                }
+            }
+            ID_D_RESET_KEYS => {
+                with_cfg(|cfg| {
+                    cfg.shortcut_preset = "ctrl_win".into();
+                    cfg.custom_shortcut_vks.clear();
+                    cfg.history_shortcut_vks = vec![0x11, 0x12, 0x48];
+                    cfg.undo_shortcut_vks = vec![0x11, 0x12, 0x5A];
+                    cfg.pause_shortcut_vks = vec![0x11, 0x12, 0x50];
+                });
+                rebuild_dashboard(hwnd);
+                dash_status(hwnd, "✓ Shortcuts reset: Ctrl+Win talk · Ctrl+Alt+H history · Ctrl+Alt+Z undo · Ctrl+Alt+P pause.");
+            }
+            // Settings page.
+            x if (ID_D_CHK_BASE..ID_D_CHK_BASE + 9).contains(&x) => {
+                let (key, _) = CHECKBOXES[x - ID_D_CHK_BASE];
+                let checked = GetDlgItem(hwnd, x as i32)
+                    .map(|c| SendMessageW(c, BM_GETCHECK, WPARAM(0), LPARAM(0)).0 == 1)
+                    .unwrap_or(false);
+                with_cfg(|cfg| set_checkbox_value(cfg, key, checked));
+                match key {
+                    "start_on_login" => apply_start_on_login(checked),
+                    "encrypt_history" => {
+                        config::set_encrypt_history(checked);
+                        config::rewrite_history_encryption();
+                    }
+                    "paused" if !checked => install_hooks(),
+                    _ => {}
+                }
+                dash_status(hwnd, "✓ Saved — takes effect immediately.");
+            }
+            ID_D_PRELOAD => {
+                with_cfg(|cfg| {
+                    cfg.preload = match cfg.preload.as_str() {
+                        "si" => "both".into(),
+                        "both" => "en".into(),
+                        "en" => "none".into(),
+                        _ => "si".into(),
+                    };
+                });
+                rebuild_dashboard(hwnd);
+                dash_status(hwnd, "Preload changed — takes effect on next app start.");
+            }
+            ID_D_MIC_COMBO if notify == CBN_SELCHANGE as usize => {
+                let sel = GetDlgItem(hwnd, ID_D_MIC_COMBO as i32)
+                    .map(|c| SendMessageW(c, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0)
+                    .unwrap_or(0);
+                let devices = audio::list_input_devices();
+                let name = if sel <= 0 {
+                    String::new()
+                } else {
+                    devices.get((sel - 1) as usize).cloned().unwrap_or_default()
+                };
+                with_cfg(|cfg| cfg.mic_device = name);
+                dash_status(hwnd, "✓ Microphone saved.");
+            }
+            x if (ID_D_ACT_BASE..ID_D_ACT_BASE + 6).contains(&x) => match x - ID_D_ACT_BASE {
+                0 => pick_and_transcribe_file(),
+                1 => match config::backup_settings() {
+                    Ok(path) => dash_status(hwnd, &format!("✓ Backed up to {}", path.display())),
+                    Err(e) => dash_status(hwnd, &format!("Backup failed: {e}")),
+                },
+                2 => match config::restore_latest_backup() {
+                    Ok(path) => {
+                        let cfg = config::load();
+                        if let Some(state) = STATE.lock().unwrap().as_mut() {
+                            state.cfg = cfg;
+                            sync_hook_config(&state.cfg);
+                        }
+                        rebuild_dashboard(hwnd);
+                        dash_status(hwnd, &format!("✓ Restored {}", path.display()));
+                    }
+                    Err(e) => dash_status(hwnd, &format!("Restore failed: {e}")),
+                },
+                3 => {
+                    let path = config::base_dir().join("data").join("history-export.txt");
+                    match config::export_history_txt(&path) {
+                        Ok(()) => open_path(&path),
+                        Err(e) => dash_status(hwnd, &format!("Export failed: {e}")),
+                    }
+                }
+                4 => open_path(&config::config_path()),
+                _ => open_onboarding(),
+            },
+            _ => {}
+        }
     }
 }

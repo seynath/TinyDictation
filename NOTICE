@@ -1,0 +1,19 @@
+TinyDictation
+Copyright 2027 Thenura (Seynath Thenura)
+
+This product includes software developed by third parties.
+See THIRD_PARTY_NOTICES.md and the LICENSES/ directory.
+
+- TinyASR speech recognition engine, models, tinylid and tinypar:
+  Telegram Messenger / dkaraush (https://github.com/dkaraush/tinyasr),
+  Apache License 2.0.
+- TinyASR models were trained primarily on YODAS v3 (ESPnet),
+  CC BY 3.0 (https://huggingface.co/datasets/espnet/yodas3);
+  see the dataset card for per-source attribution.
+- Silero VAD: Copyright (c) 2020-present Silero Team, MIT License
+  (https://github.com/snakers4/silero-vad).
+- Rust crates: see THIRD_PARTY_NOTICES.md (MIT / Apache-2.0 and
+  other permissive licences).
+
+TinyDictation is not affiliated with or endorsed by Telegram,
+Wispr, ESPnet, or the Silero Team.

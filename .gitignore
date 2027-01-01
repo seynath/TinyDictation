@@ -1,6 +1,35 @@
+# Build output
 /target
-/vendor
+/dist
+
+# Vendored TinyASR (git submodule / manual clone — see CONTRIBUTING.md)
+/vendor/*
+!/vendor/tinyasr
+/vendor-tinyasr-backup
+
+# Speech models — download via scripts/download-models.ps1, never commit
 /models
+*.tzf
+*.tzf.gz
+*.tpar
+*.tpar.gz
+tinylid.bin*
+silero_vad.onnx*
+
+# User data — personal, never commit
+/config/config.json
+/config/*.bak*
+*.part
 /data
+history.json
+draft.json
 *.wav
-Cargo.lock
+*.mp3
+*.m4a
+
+# Local cruft
+*.pdb
+*.log
+.DS_Store
+Thumbs.db
+assets/RC[0-9]*

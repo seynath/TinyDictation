@@ -86,7 +86,7 @@ mod win {
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_RETURN, VK_V,
+        KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RETURN, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_V,
     };
 
     const CF_UNICODETEXT: u32 = 13;
@@ -152,6 +152,23 @@ mod win {
                     dwExtraInfo: 0,
                 },
             },
+        }
+    }
+
+    /// Synthetic KEYUP for every modifier. Fail-safe against stuck
+    /// Ctrl/Win/Alt/Shift (v0.3 incident): called before/after paste,
+    /// on dictation end/cancel, pause, quit, panic and watchdog trips.
+    /// These events are injected; the keyboard hook ignores injected
+    /// events, so this cannot feed back into shortcut state.
+    pub fn release_all_modifiers() {
+        let inputs: Vec<INPUT> = [
+            VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN,
+        ]
+        .iter()
+        .map(|vk| key(*vk, true))
+        .collect();
+        unsafe {
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
         }
     }
 
@@ -246,14 +263,28 @@ pub fn copy_to_clipboard(text: &str) -> bool {
 /// foreground app (config `send_apps` + `focus_is_password`).
 pub fn press_enter() {
     #[cfg(windows)]
-    win::press_enter();
+    {
+        win::release_all_modifiers();
+        win::press_enter();
+        win::release_all_modifiers();
+    }
+}
+
+/// Release every modifier key (synthetic KEYUPs). See win module.
+pub fn release_all_modifiers() {
+    #[cfg(windows)]
+    win::release_all_modifiers();
 }
 
 /// Send `n` Backspace presses (e.g. erasing a spoken command word or a
 /// dictated phrase the user asked to delete). No-op for n = 0.
 pub fn send_backspaces(n: usize) {
     #[cfg(windows)]
-    win::send_backspaces(n);
+    {
+        win::release_all_modifiers();
+        win::send_backspaces(n);
+        win::release_all_modifiers();
+    }
     #[cfg(not(windows))]
     let _ = n;
 }
@@ -271,7 +302,11 @@ pub fn insert_text(text: &str, method: &str) -> Result<&'static str, String> {
         if method != "type" {
             let saved = win::get_clipboard_text();
             if win::set_clipboard_text(text) {
+                // If the user is still physically holding Win/Alt from
+                // the dictation chord, Ctrl+V would land as Win+Ctrl+V.
+                win::release_all_modifiers();
                 win::send_ctrl_v();
+                win::release_all_modifiers();
                 // Slow apps (Electron, browsers) may read the clipboard
                 // late; restoring too early pastes the OLD clipboard and
                 // the dictation looks lost. Scale the wait with length.
@@ -285,7 +320,9 @@ pub fn insert_text(text: &str, method: &str) -> Result<&'static str, String> {
                 return Ok("paste");
             }
         }
+        win::release_all_modifiers();
         win::type_unicode(text);
+        win::release_all_modifiers();
         Ok("type")
     }
     #[cfg(not(windows))]

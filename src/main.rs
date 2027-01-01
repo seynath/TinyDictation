@@ -6,6 +6,7 @@ mod asr;
 mod audio;
 mod cleanup;
 mod config;
+mod hook_logic;
 mod format;
 mod insert;
 mod singlish;
@@ -52,12 +53,12 @@ fn main() {
         std::process::exit(cli_transcribe(&args[2..]));
     }
     if args.len() > 1 && (args[1] == "--help" || args[1] == "-h") {
-        println!("tinydictation                  run the tray app (hold Ctrl+Win to dictate)");
+        println!("tinydictation [--dashboard]    run the tray app (hold Ctrl+Win to dictate)");
         println!("tinydictation transcribe [--lang si|en] [--beam N] [--segment S] <file.wav>");
         return;
     }
     #[cfg(windows)]
-    win_app::run();
+    win_app::run(args.iter().any(|a| a == "--dashboard"));
     #[cfg(not(windows))]
     eprintln!("The tray app is Windows-only; use `transcribe` here.");
 }

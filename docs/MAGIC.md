@@ -1,9 +1,9 @@
 # Magic backlog — convenience features beyond raw transcription
 
 Design rule: every magic must work **fully offline**, add **no account**, and
-keep the app small. Status counts are honest for the Windows v0.3 build.
+keep the app small. Status counts are honest for the Windows v0.4 build.
 
-**Summary: 31 done · 1 partial · 2 todo (34 total)**
+**Summary: 34 done · 1 partial · 2 todo (37 total)**
 
 ## Done
 1. **Hold-to-talk anywhere** — hold the shortcut, speak, release; text lands
@@ -86,13 +86,27 @@ keep the app small. Status counts are honest for the Windows v0.3 build.
     length, Unicode typing fallback, password-field refusal;
     ~3.3× realtime on the reference i7.
 
+32. **Dashboard main window (v0.4)** — tray click / desktop shortcut opens a
+   native dark acrylic dashboard: Home (status, selectors, try-it box, mic
+   level, stats, recent), History, Dictionary + vocabulary CRUD, Snippets
+   CRUD, Shortcuts, Settings, About/Licenses. Close minimises to tray.
+33. **Customizable helper shortcuts + hook fail-safes (v0.4)** — History /
+   Undo / Pause chords are recordable (defaults Ctrl+Alt+H/Z/P) with
+   conflict warnings and reset; recorder times out after 10 s, Esc aborts;
+   Ctrl+Alt+Shift+Esc panic-disables the hook; paired keydown/keyup
+   swallowing + injected-event filtering + watchdog fix the v0.3 stuck-Win
+   bug (Win pressed before Ctrl had its keyup swallowed).
+34. **Proper icon (v0.4)** — programmatic mic + soundwave icon, 16–256 px
+   .ico/PNGs in `assets/`, embedded in the exe with version info, tray
+   recording variant (red dot), desktop/Start shortcuts.
+
 ## Partial
-32. **Auto-update check** — start-on-login is done; signed auto-update needs a
+35. **Auto-update check** — start-on-login is done; signed auto-update needs a
     release/signing pipeline that doesn't exist yet, so no fake updater.
 
 ## Todo
-33. **Android IME keyboard** — same Rust core, platform shell (next platform).
-34. **Mac menu-bar app** — after Android, per Thenura.
+36. **Android IME keyboard** — same Rust core, platform shell (next platform).
+37. **Mac menu-bar app** — after Android, per Thenura.
 
 ## Explicitly not doing (for now)
 - Cloud LLM cleanup (Wispr-style rewriting): breaks offline/privacy promise.

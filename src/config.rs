@@ -18,6 +18,9 @@ fn default_mic_gain() -> f32 { 1.0 }
 fn default_insert_method() -> String { "paste".to_string() }
 fn default_shortcut_preset() -> String { "ctrl_win".to_string() }
 fn default_mouse_button() -> u32 { 1 }
+fn default_history_shortcut() -> Vec<u32> { vec![0x11, 0x12, 0x48] } // Ctrl+Alt+H
+fn default_undo_shortcut() -> Vec<u32> { vec![0x11, 0x12, 0x5A] } // Ctrl+Alt+Z
+fn default_pause_shortcut() -> Vec<u32> { vec![0x11, 0x12, 0x50] } // Ctrl+Alt+P
 fn default_send_apps() -> Vec<String> {
     ["whatsapp.exe", "telegram.exe", "discord.exe", "slack.exe"]
         .iter()
@@ -190,6 +193,13 @@ pub struct Config {
     /// Write spoken numbers as digits ("twenty five" -> "25") in cleanup.
     #[serde(default = "default_true")]
     pub format_numbers: bool,
+    /// Global helper chords (VK codes, all held; last key non-modifier).
+    #[serde(default = "default_history_shortcut")]
+    pub history_shortcut_vks: Vec<u32>,
+    #[serde(default = "default_undo_shortcut")]
+    pub undo_shortcut_vks: Vec<u32>,
+    #[serde(default = "default_pause_shortcut")]
+    pub pause_shortcut_vks: Vec<u32>,
 }
 
 impl Default for Config {
@@ -243,6 +253,9 @@ impl Default for Config {
             encrypt_history: false,
             onboarding_done: false,
             format_numbers: true,
+            history_shortcut_vks: default_history_shortcut(),
+            undo_shortcut_vks: default_undo_shortcut(),
+            pause_shortcut_vks: default_pause_shortcut(),
         }
     }
 }
@@ -267,6 +280,19 @@ impl Config {
             changed = true;
         }
         changed
+    }
+
+    /// Drop entries already destroyed by an encoding accident (U+FFFD
+    /// replacement chars cannot be recovered); seeded entries are then
+    /// re-merged by `merge_seeds`. Learned ASCII corrections survive.
+    pub fn repair_mojibake(&mut self) -> bool {
+        let bad = |s: &str| s.contains('\u{fffd}');
+        let before = self.dictionary.len() + self.snippets.len() + self.fillers.len();
+        self.dictionary.retain(|k, v| !bad(k) && !bad(v));
+        self.snippets.retain(|k, v| !bad(k) && !bad(v));
+        self.fillers.retain(|f| !bad(f));
+        self.vocabulary.retain(|f| !bad(f));
+        before != self.dictionary.len() + self.snippets.len() + self.fillers.len()
     }
 
     pub fn preload_langs(&self) -> Vec<&'static str> {
@@ -298,12 +324,26 @@ pub fn config_path() -> PathBuf {
     base_dir().join("config").join("config.json")
 }
 
+/// Strip a UTF-8 BOM if present. Config is written WITH a BOM (see
+/// `save`) so Windows tools that guess ANSI for BOM-less UTF-8
+/// (PowerShell 5.1 `Get-Content`, older Notepad) show Sinhala correctly
+/// instead of mojibake; every reader here tolerates either form.
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
+}
+
 pub fn load() -> Config {
     let path = config_path();
     if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Ok(mut cfg) = serde_json::from_str::<Config>(&text) {
+        // One-time pre-v0.4 backup before anything rewrites the file.
+        let backup = path.with_file_name("config.json.bak-v03");
+        if !backup.exists() {
+            let _ = std::fs::copy(&path, &backup);
+        }
+        if let Ok(mut cfg) = serde_json::from_str::<Config>(strip_bom(&text)) {
             set_encrypt_history(cfg.encrypt_history);
-            if cfg.merge_seeds() {
+            let repaired = cfg.repair_mojibake();
+            if cfg.merge_seeds() || repaired {
                 save(&cfg);
             }
             return cfg;
@@ -321,7 +361,8 @@ pub fn save(cfg: &Config) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(text) = serde_json::to_string_pretty(cfg) {
-        let _ = std::fs::write(path, text);
+        // UTF-8 with BOM: see strip_bom.
+        let _ = std::fs::write(path, format!("\u{feff}{text}"));
     }
 }
 
@@ -357,6 +398,7 @@ pub fn load_history() -> Vec<HistoryEntry> {
     let Ok(raw) = std::fs::read_to_string(history_path()) else {
         return Vec::new();
     };
+    let raw = strip_bom(&raw).to_string();
     let json = if let Some(hex) = raw
         .strip_prefix(ENCRYPTED_HEADER)
         .or_else(|| raw.strip_prefix("TDENC1\r\n"))
@@ -501,7 +543,7 @@ pub fn export_history_txt(path: &std::path::Path) -> Result<(), String> {
                 .map_err(|e| format!("export history: {e}"))?;
         }
     }
-    std::fs::write(path, out).map_err(|e| format!("export history: {e}"))
+    std::fs::write(path, format!("\u{feff}{out}")).map_err(|e| format!("export history: {e}"))
 }
 
 // ---- hex + DPAPI -------------------------------------------------------
@@ -720,7 +762,7 @@ pub fn clear_draft() {
 pub fn take_draft() -> Option<Draft> {
     let text = std::fs::read_to_string(draft_path()).ok()?;
     clear_draft();
-    let draft: Draft = serde_json::from_str(&text).ok()?;
+    let draft: Draft = serde_json::from_str(strip_bom(&text)).ok()?;
     if draft.text.trim().is_empty() {
         None
     } else {
@@ -818,5 +860,34 @@ mod tests {
         assert!(cfg.sound_cues && cfg.format_numbers);
         assert_eq!(cfg.mic_device, "");
         assert!(!cfg.onboarding_done);
+        assert_eq!(cfg.history_shortcut_vks, vec![0x11, 0x12, 0x48]);
+        assert_eq!(cfg.undo_shortcut_vks, vec![0x11, 0x12, 0x5A]);
+        assert_eq!(cfg.pause_shortcut_vks, vec![0x11, 0x12, 0x50]);
+    }
+
+    #[test]
+    fn sinhala_config_roundtrip_with_bom() {
+        let mut cfg = Config::default();
+        cfg.dictionary.insert("ඇප්ලිකේෂන්".into(), "application".into());
+        cfg.snippets.insert("ස්තූතියි".into(), "බොහොම ස්තූතියි!".into());
+        cfg.fillers.push("ඒ කියන්නේ".into());
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        // Written form carries a BOM; reader strips it; text is intact.
+        let written = format!("\u{feff}{json}");
+        let back: Config = serde_json::from_str(strip_bom(&written)).unwrap();
+        assert_eq!(back.dictionary["ඇප්ලිකේෂන්"], "application");
+        assert_eq!(back.snippets["ස්තූතියි"], "බොහොම ස්තූතියි!");
+        assert!(back.fillers.iter().any(|f| f == "ඒ කියන්නේ"));
+        assert!(!written.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn mojibake_repair_keeps_learned_corrections() {
+        let mut cfg = Config::default();
+        cfg.dictionary.insert("keybord".into(), "keyboard".into());
+        cfg.dictionary.insert("\u{fffd}\u{fffd}".into(), "broken".into());
+        assert!(cfg.repair_mojibake());
+        assert_eq!(cfg.dictionary["keybord"], "keyboard");
+        assert_eq!(cfg.dictionary.len(), Config::default().dictionary.len());
     }
 }

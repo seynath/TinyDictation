@@ -1,0 +1,22 @@
+Creative Commons Attribution 3.0 Unported (CC BY 3.0) — attribution notice
+
+TinyASR models were trained primarily on YODAS v3 (ESPnet),
+a corpus of Creative Commons-licensed YouTube audio, licensed
+under CC BY 3.0.
+
+  Dataset:   YODAS v3 — https://huggingface.co/datasets/espnet/yodas3
+             (see the dataset card for per-source attribution)
+  Licence:   https://creativecommons.org/licenses/by/3.0/
+  Legal code: https://creativecommons.org/licenses/by/3.0/legalcode
+
+Source wording (vendor/tinyasr/README.md, "License" section):
+"Models were trained primarily on YODAS v3 (ESPnet, CC BY 3.0),
+a corpus of Creative Commons-licensed YouTube audio; see the
+dataset card for per-source attribution."
+
+What CC BY 3.0 means here, in short: the training data may be used,
+including commercially, provided appropriate credit is given (this
+notice + the credit line in THIRD_PARTY_NOTICES.md), a link to the
+licence is provided, and changes are indicated where applicable.
+This notice is a summary; the legal code at the link above governs.
+TinyDictation does not redistribute the YODAS dataset itself.
