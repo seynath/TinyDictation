@@ -57,13 +57,62 @@ pub struct Cleanup<'a> {
     pub fillers: &'a [String],
     pub profile: Profile,
     pub mode: Mode,
+    /// Format spoken numbers (phones, percent, money, dates) via
+    /// crate::format. Never applied to the Exact profile or Raw mode.
+    pub format_numbers: bool,
 }
 
 /// Voice commands recognised at the end of (or inside) a dictation.
-/// Returns (text, action) where action may request deleting the previous
-/// sentence from the target app (handled by the caller via backspaces is
-/// risky, so "delete that" only removes it from this dictation buffer).
+/// ("delete that" only removes text from this dictation buffer; deleting
+/// from the target app via backspaces would be risky.)
 pub fn apply(raw: &str, c: &Cleanup) -> String {
+    apply_with_action(raw, c).0
+}
+
+/// Like `apply`, but also reports a trailing send command
+/// ("... හරි send it.", "... යවන්න", or a lone "send"): the command is
+/// stripped from the text and the bool tells the caller to press Enter
+/// after inserting. Only a command in final position counts — "send"
+/// inside a sentence is ordinary dictated text.
+pub fn apply_with_action(raw: &str, c: &Cleanup) -> (String, bool) {
+    let (stripped, send) = strip_send_command(raw);
+    (apply_inner(stripped, c), send)
+}
+
+/// Strip a trailing send command, returning (remaining text, send?).
+fn strip_send_command(raw: &str) -> (&str, bool) {
+    // Trailing punctuation the ASR added ("send it.") is not part of
+    // the command, and neither is a comma before it ("හරි, send it").
+    let text = raw
+        .trim()
+        .trim_end_matches(['.', '!', '?', '।', ' ', '\t']);
+    let lower = text.to_lowercase();
+    // Longest first so "send it" wins over "send".
+    for command in ["send it", "send", "යවන්න", "යවපන්"] {
+        if !lower.ends_with(command) {
+            continue;
+        }
+        // Case-folding preserves byte length for Latin and Sinhala, so
+        // the command occupies the same bytes in the original text.
+        let idx = text.len() - command.len();
+        if !text.is_char_boundary(idx) {
+            continue;
+        }
+        // Must be a whole final phrase: start of text, or preceded by
+        // whitespace/punctuation — never glued to a word ("resend",
+        // "යවන්නකෝ" are dictated text, not commands).
+        let boundary = text[..idx]
+            .chars()
+            .last()
+            .map_or(true, |ch| !ch.is_alphanumeric() && ch != '\u{200d}');
+        if boundary {
+            return (text[..idx].trim_end_matches([' ', '\t', ',']), true);
+        }
+    }
+    (raw.trim(), false)
+}
+
+fn apply_inner(raw: &str, c: &Cleanup) -> String {
     let mut text = raw.trim().to_string();
     if text.is_empty() || c.mode == Mode::Raw {
         return text;
@@ -101,6 +150,13 @@ pub fn apply(raw: &str, c: &Cleanup) -> String {
 
     if c.profile == Profile::Exact {
         return text.trim().to_string();
+    }
+
+    // 3b. Spoken-number formatting (phones, percent, money, dates).
+    //     After the dictionary so user corrections win; Exact returned
+    //     above and Raw returned earlier, so neither is reformatted.
+    if c.format_numbers {
+        text = crate::format::format_numbers(&text);
     }
 
     // 4. Filler removal (whole words).
@@ -395,28 +451,10 @@ fn capitalize_sentences(text: &str) -> String {
     out
 }
 
-/// Singlish output mode (backlog, partial): transliterate Sinhala script to
-/// Latin. A small built-in table covers common letters; full accuracy needs a
-/// proper scheme, so this is behind a config flag and marked partial.
+/// Singlish output mode: full Sinhala -> Latin transliteration
+/// (see crate::singlish for the scheme).
 pub fn to_singlish(text: &str) -> String {
-    // Intentionally conservative: only map standalone common words for now.
-    let map: &[(&str, &str)] = &[
-        ("මම", "mama"),
-        ("ඔයා", "oya"),
-        ("එක", "eka"),
-        ("නෑ", "naa"),
-        ("ඔව්", "ow"),
-        ("හරි", "hari"),
-        ("කියලා", "kiyala"),
-        ("වගේ", "wage"),
-        ("මේක", "meka"),
-        ("ඒක", "eka"),
-    ];
-    let mut out = text.to_string();
-    for (si, la) in map {
-        out = out.replace(si, la);
-    }
-    out
+    crate::singlish::to_singlish(text)
 }
 
 #[cfg(test)]
@@ -429,7 +467,14 @@ mod tests {
         f: &'a [String],
         p: Profile,
     ) -> Cleanup<'a> {
-        Cleanup { dictionary: d, snippets: s, fillers: f, profile: p, mode: Mode::Clean }
+        Cleanup {
+            dictionary: d,
+            snippets: s,
+            fillers: f,
+            profile: p,
+            mode: Mode::Clean,
+            format_numbers: false,
+        }
     }
 
     #[test]
@@ -482,7 +527,14 @@ mod tests {
         f: &'a [String],
         m: Mode,
     ) -> Cleanup<'a> {
-        Cleanup { dictionary: d, snippets: s, fillers: f, profile: Profile::Normal, mode: m }
+        Cleanup {
+            dictionary: d,
+            snippets: s,
+            fillers: f,
+            profile: Profile::Normal,
+            mode: m,
+            format_numbers: false,
+        }
     }
 
     #[test]
@@ -550,5 +602,64 @@ mod tests {
             apply("First one. Wrong thing delete that", &ctx(&d, &s, &f, Profile::Normal)),
             "First one."
         );
+    }
+
+    #[test]
+    fn send_command_detection() {
+        let d = BTreeMap::new();
+        let s = BTreeMap::new();
+        let f = vec![];
+        let c = ctx(&d, &s, &f, Profile::Normal);
+        // Final phrase, with ASR punctuation, in either language.
+        assert_eq!(apply_with_action("හරි send it.", &c), ("හරි".into(), true));
+        assert_eq!(apply_with_action("හරි, send it", &c), ("හරි".into(), true));
+        assert_eq!(
+            apply_with_action("මම හෙට එනවා යවන්න", &c),
+            ("මම හෙට එනවා".into(), true)
+        );
+        assert_eq!(
+            apply_with_action("හරි යවපන්.", &c),
+            ("හරි".into(), true)
+        );
+        // Lone command: nothing to insert, just send.
+        assert_eq!(apply_with_action("send", &c), (String::new(), true));
+        assert_eq!(apply_with_action("Send it!", &c), (String::new(), true));
+        assert_eq!(apply_with_action("යවන්න", &c), (String::new(), true));
+        // Not final / not a whole phrase: ordinary dictated text.
+        assert_eq!(
+            apply_with_action("send it to him tomorrow", &c),
+            ("send it to him tomorrow".into(), false)
+        );
+        assert_eq!(
+            apply_with_action("please resend", &c),
+            ("please resend".into(), false)
+        );
+        assert_eq!(
+            apply_with_action("මම හෙට එනවා", &c),
+            ("මම හෙට එනවා".into(), false)
+        );
+        // apply() strips the command too, ignoring the action.
+        assert_eq!(apply("හරි send it.", &c), "හරි");
+    }
+
+    #[test]
+    fn format_numbers_integration() {
+        let d = BTreeMap::new();
+        let s = BTreeMap::new();
+        let f = vec![];
+        let mut c = ctx(&d, &s, &f, Profile::Normal);
+        let spoken = "call zero seven seven one two three four five six seven, 50 percent";
+        // Flag off: untouched.
+        assert_eq!(apply(spoken, &c), spoken);
+        // Flag on: phone grouped, percent signed.
+        c.format_numbers = true;
+        assert_eq!(apply(spoken, &c), "call 077 123 4567, 50%");
+        // Exact profile and Raw mode are never reformatted.
+        let mut exact = ctx(&d, &s, &f, Profile::Exact);
+        exact.format_numbers = true;
+        assert_eq!(apply(spoken, &exact), spoken);
+        let mut raw = ctx_mode(&d, &s, &f, Mode::Raw);
+        raw.format_numbers = true;
+        assert_eq!(apply(spoken, &raw), spoken);
     }
 }

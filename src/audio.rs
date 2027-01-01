@@ -9,10 +9,38 @@ pub struct Mic {
     pub level_rx: Receiver<f32>,
 }
 
-pub fn start(gain: f32) -> Result<Mic, String> {
+/// Names of available input devices, in host order, de-duplicated.
+/// Empty when the host enumerates none (caller falls back to default).
+pub fn list_input_devices() -> Vec<String> {
     let host = cpal::default_host();
-    let device = host
-        .default_input_device()
+    let mut names: Vec<String> = Vec::new();
+    if let Ok(devices) = host.input_devices() {
+        for device in devices {
+            if let Ok(name) = device.name() {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Start capture. `gain` is the manual multiplier; `auto_gain` (whisper
+/// mode) adds an adaptive stage targeting a ~0.45 peak, total gain
+/// clamped to 1..=14; `device_name` selects an input by exact name
+/// ("" or not found = system default device).
+pub fn start(gain: f32, auto_gain: bool, device_name: &str) -> Result<Mic, String> {
+    let host = cpal::default_host();
+    let chosen = if device_name.is_empty() {
+        None
+    } else {
+        host.input_devices().ok().and_then(|mut devices| {
+            devices.find(|d| d.name().map(|n| n == device_name).unwrap_or(false))
+        })
+    };
+    let device = chosen
+        .or_else(|| host.default_input_device())
         .ok_or("no microphone found")?;
     let config = device
         .default_input_config()
@@ -23,14 +51,36 @@ pub fn start(gain: f32) -> Result<Mic, String> {
     let (ltx, level_rx) = channel::<f32>();
 
     let mut resampler = Resampler::new(rate, 16_000);
+    // Auto-gain state, moved into the (single) stream callback below:
+    // a peak envelope (fast attack, slow release) and the adaptive gain
+    // derived from it (drops fast against clipping, rises slowly so
+    // pauses don't pump room noise up between words).
+    let mut envelope = 0f32;
+    let mut agc_gain = 1f32;
     let mut make_cb = |tx: Sender<Vec<f32>>, ltx: Sender<f32>| {
         move |mono: &[f32]| {
             let peak = mono.iter().fold(0f32, |a, s| a.max(s.abs()));
-            let _ = ltx.send(peak);
-            let gained: Vec<f32> = mono
-                .iter()
-                .map(|s| (s * gain).clamp(-1.0, 1.0))
-                .collect();
+            let total_gain = if auto_gain {
+                let coeff = if peak > envelope { 0.6 } else { 0.02 };
+                envelope += (peak - envelope) * coeff;
+                if envelope > 0.003 {
+                    // Below ~-50 dBFS treat as silence: hold the gain
+                    // instead of chasing noise up to maximum.
+                    let desired = (0.45 / envelope).clamp(1.0, 14.0);
+                    let gcoeff = if desired < agc_gain { 0.5 } else { 0.08 };
+                    agc_gain += (desired - agc_gain) * gcoeff;
+                    agc_gain = agc_gain.clamp(1.0, 14.0);
+                }
+                (gain * agc_gain).clamp(1.0, 14.0)
+            } else {
+                gain
+            };
+            let gained: Vec<f32> =
+                mono.iter().map(|s| soft_clamp(s * total_gain)).collect();
+            // Report the post-gain level so the pill meter matches what
+            // the recogniser hears (matters most in whisper mode).
+            let level = gained.iter().fold(0f32, |a, s| a.max(s.abs()));
+            let _ = ltx.send(level);
             let out = resampler.process(&gained);
             if !out.is_empty() {
                 let _ = tx.send(out);
@@ -82,6 +132,17 @@ pub fn start(gain: f32) -> Result<Mic, String> {
 
     stream.play().map_err(|e| format!("mic play: {e}"))?;
     Ok(Mic { _stream: stream, rx, level_rx })
+}
+
+/// Soft-knee limiter: linear below 0.85, asymptotic to ±1 above it, so
+/// auto-gain overshoot rounds off instead of hard-clipping consonants.
+fn soft_clamp(x: f32) -> f32 {
+    let a = x.abs();
+    if a <= 0.85 {
+        x
+    } else {
+        x.signum() * (0.85 + 0.149 * (1.0 - (-(a - 0.85) / 0.15).exp()))
+    }
 }
 
 fn downmix(data: &[f32], channels: usize) -> Vec<f32> {
@@ -174,4 +235,57 @@ pub fn read_wav_16k(path: &std::path::Path) -> Result<Vec<f32>, String> {
     };
     let mut r = Resampler::new(rate, 16_000);
     Ok(r.process(&mono))
+}
+
+/// Write mono f32 @ 16 kHz samples as a PCM16 WAV (the exact format
+/// `read_wav_16k` and TinyASR expect). Useful for saving a dictation
+/// clip to re-transcribe or attach to a bug report.
+pub fn write_wav_16k(path: &std::path::Path, samples: &[f32]) -> Result<(), String> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&16_000u32.to_le_bytes());
+    bytes.extend_from_slice(&32_000u32.to_le_bytes()); // byte rate
+    bytes.extend_from_slice(&2u16.to_le_bytes()); // block align
+    bytes.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("write wav: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_clamp_is_linear_then_bounded() {
+        assert_eq!(soft_clamp(0.5), 0.5);
+        assert_eq!(soft_clamp(-0.85), -0.85);
+        assert!(soft_clamp(2.0) < 1.0 && soft_clamp(2.0) > 0.99);
+        assert!(soft_clamp(-10.0) > -1.0);
+    }
+
+    #[test]
+    fn wav_roundtrip() {
+        let samples: Vec<f32> = (0..1600).map(|i| (i as f32 / 1600.0) * 0.8 - 0.4).collect();
+        let path = std::env::temp_dir()
+            .join(format!("tinydictation-wav-test-{}.wav", std::process::id()));
+        write_wav_16k(&path, &samples).unwrap();
+        let back = read_wav_16k(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(back.len(), samples.len());
+        for (a, b) in samples.iter().zip(&back) {
+            assert!((a - b).abs() < 0.001, "{a} vs {b}");
+        }
+    }
 }

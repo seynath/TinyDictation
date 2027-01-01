@@ -140,6 +140,108 @@ impl Engine {
             segments,
         )
     }
+
+    /// Whole-file transcription keeping TinyASR's sentence pieces and
+    /// their word timings (for SRT/subtitle export). Empty on failure
+    /// (e.g. language not in this pack) rather than panicking.
+    pub fn transcribe_timed(
+        &self,
+        samples: &[f32],
+        opts: SessionOpts,
+        vocabulary: &[String],
+    ) -> Vec<TimedPiece> {
+        let mut inner =
+            match tinyasr::Transcription::new(&self.models, &self.lang, opts.beam.max(1)) {
+                Ok(inner) => inner,
+                Err(_) => return Vec::new(),
+            };
+        if !vocabulary.is_empty() {
+            let phrases: Vec<&str> = vocabulary.iter().map(|s| s.as_str()).collect();
+            let _ = inner.set_context_phrases(&phrases, 0.0);
+        }
+        for chunk in samples.chunks(16_000) {
+            let _ = inner.push(chunk);
+        }
+        let _ = inner.finish();
+        let mut pieces = Vec::new();
+        for words in inner {
+            let (Some(first), Some(last)) = (words.first(), words.last()) else {
+                continue;
+            };
+            let text = words_to_string(&words);
+            let text = text.trim().to_string();
+            if text.is_empty() {
+                continue;
+            }
+            pieces.push(TimedPiece {
+                start: first.start,
+                end: last.end.max(first.start),
+                text,
+            });
+        }
+        pieces
+    }
+}
+
+/// One sentence-sized piece of a timed transcription (seconds from the
+/// start of the audio).
+#[derive(Clone, Debug)]
+pub struct TimedPiece {
+    pub start: f32,
+    pub end: f32,
+    pub text: String,
+}
+
+/// Load the tinylid spoken-language detector, with Silero VAD attached
+/// when available so it only hears speech, not silence/music.
+/// (Vendored tinyasr exposes `lid::Model::from_bytes`, not a from_file.)
+pub fn load_lid() -> Result<tinyasr::lid::Model, String> {
+    let path = ensure_uncompressed("tinylid.bin")?;
+    let bytes = std::fs::read(&path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut model = tinyasr::lid::Model::from_bytes(&bytes)
+        .map_err(|e| format!("tinylid load: {e}"))?;
+    if let Ok(vad_path) = ensure_uncompressed("silero_vad.onnx") {
+        if let Ok(vad_bytes) = std::fs::read(&vad_path) {
+            let _ = model.set_vad(&vad_bytes);
+        }
+    }
+    Ok(model)
+}
+
+/// Detect Sinhala vs English in 16 kHz mono samples.
+/// Returns (language code, probability); None = no speech found.
+/// The probability is relative to these two candidates only.
+pub fn detect_language(
+    lid: &tinyasr::lid::Model,
+    samples: &[f32],
+) -> Option<(String, f32)> {
+    lid.detect(samples, &["si", "en"])
+}
+
+/// Render timed pieces as an SRT subtitle file body.
+pub fn to_srt(pieces: &[TimedPiece]) -> String {
+    let mut out = String::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}\n\n",
+            i + 1,
+            srt_timestamp(piece.start),
+            srt_timestamp(piece.end.max(piece.start)),
+            piece.text.trim()
+        ));
+    }
+    out
+}
+
+fn srt_timestamp(seconds: f32) -> String {
+    // Round once in total milliseconds so 59.9999s carries into the
+    // next minute instead of printing ",1000".
+    let total_ms = (seconds.max(0.0) as f64 * 1000.0).round() as u64;
+    let (h, rem) = (total_ms / 3_600_000, total_ms % 3_600_000);
+    let (m, rem) = (rem / 60_000, rem % 60_000);
+    let (s, ms) = (rem / 1000, rem % 1000);
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
 }
 
 /// Durable accumulation across session rotations. Finished segments are
@@ -351,6 +453,21 @@ mod tests {
         assert!(!replace_is_safe(&long, "tiny"));
         assert!(replace_is_safe(&long, &long));
         assert!(replace_is_safe("short.", "Short!"));
+    }
+
+    #[test]
+    fn srt_formatting() {
+        let pieces = vec![
+            TimedPiece { start: 0.0, end: 1.5, text: "Hello world.".into() },
+            TimedPiece { start: 61.25, end: 3661.9999, text: "Second piece.".into() },
+        ];
+        assert_eq!(
+            to_srt(&pieces),
+            "1\n00:00:00,000 --> 00:00:01,500\nHello world.\n\n\
+             2\n00:01:01,250 --> 01:01:02,000\nSecond piece.\n\n"
+        );
+        assert_eq!(to_srt(&[]), "");
+        assert_eq!(srt_timestamp(-3.0), "00:00:00,000");
     }
 
     #[test]

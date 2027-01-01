@@ -16,8 +16,17 @@ needed after download, your voice never leaves the device.
   word count; it grows to 6 rows for long dictation.
 - **Long dictation is safe**: sessions rotate every 60 s into durable
   segments and a crash-safe draft is kept, so minutes of speech never vanish.
-- Tray menu: language (සිංහල/English), **Meaning ✦ / Clean / Raw** mode,
-  **Add correction…** (teach a misheard word), history, settings, stats.
+- Tray click = **History** (search, copy, re-insert, edit-to-teach);
+  `Ctrl+Alt+H` opens it too, `Ctrl+Alt+Z` undoes the last dictation.
+- Tray menu: language (සිංහල/English/**Auto 🌐** via tinylid), output
+  (සිංහල script / **Singlish Latin**), **Meaning ✦ / Clean / Raw** mode,
+  **Add correction…**, **Transcribe file…** (txt + srt), pause, settings.
+- **Settings window**: shortcut presets (Ctrl+Win, **Ctrl+Fn**, Right Ctrl,
+  CapsLock, Ctrl+Alt, recorded custom chord), **Test Fn key** diagnostic
+  (many laptop Fn keys never reach Windows — the test shows what yours
+  emits), whisper auto-gain, mouse side-button trigger, send-on-command,
+  start with Windows, DPAPI-encrypted history, mic picker, backup/restore.
+- After dictating, the pill confirms "✓ Inserted · N words · in History".
 - Voice commands: "new line", "අලුත් පේළිය", "new paragraph", "delete that".
 - Say a snippet trigger (e.g. "my email") to insert its expansion.
 
@@ -40,7 +49,8 @@ the Start menu does not open. Plain `Win` shortcuts without Ctrl are untouched.
 
 ## Privacy
 - Recognition runs 100% on-device (TinyASR INT4 models).
-- Audio is never stored. History keeps only final text (last 200), locally.
+- Audio is never stored. History keeps only final text (last 500), locally;
+  optional DPAPI encryption at rest (Settings).
 - A crash-safe draft of the current dictation is kept in `data/draft.json`
   while you speak and deleted after a successful insert.
 - No account, no telemetry, no network calls in the app.
@@ -53,8 +63,9 @@ the Start menu does not open. Plain `Win` shortcuts without Ctrl are untouched.
 - `models/` — TinyASR packs (`.tzf.gz` are decompressed on first run).
 
 Known limits: clipboard restore preserves text only (not images/files);
-password-field detection is best-effort; auto language detection is manual
-for now. See `docs/MAGIC.md` for the full feature backlog with honest status.
+password-field detection is best-effort; Ctrl+Fn works only if the keyboard
+emits an Fn code to Windows (Settings → Test Fn key tells you). See
+`docs/MAGIC.md` for the full feature backlog with honest status.
 
 ## Build (Windows)
 ```

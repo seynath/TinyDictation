@@ -86,7 +86,7 @@ mod win {
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_V,
+        KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_RETURN, VK_V,
     };
 
     const CF_UNICODETEXT: u32 = 13;
@@ -167,6 +167,34 @@ mod win {
         }
     }
 
+    pub fn press_enter() {
+        let inputs = [key(VK_RETURN, false), key(VK_RETURN, true)];
+        unsafe {
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    pub fn send_backspaces(n: usize) {
+        // Chunked like type_unicode: one giant SendInput can outrun
+        // slow (Electron/browser) targets and drop keystrokes.
+        let mut remaining = n;
+        while remaining > 0 {
+            let batch = remaining.min(50);
+            let mut inputs = Vec::with_capacity(batch * 2);
+            for _ in 0..batch {
+                inputs.push(key(VK_BACK, false));
+                inputs.push(key(VK_BACK, true));
+            }
+            unsafe {
+                SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+            }
+            remaining -= batch;
+            if remaining > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+
     pub fn type_unicode(text: &str) {
         let mut inputs = Vec::new();
         for unit in text.encode_utf16() {
@@ -211,6 +239,23 @@ pub fn copy_to_clipboard(text: &str) -> bool {
         let _ = text;
         false
     }
+}
+
+/// Press Enter in the focused app (spoken "send" command). No password
+/// guard here: the caller decides whether Enter is appropriate for the
+/// foreground app (config `send_apps` + `focus_is_password`).
+pub fn press_enter() {
+    #[cfg(windows)]
+    win::press_enter();
+}
+
+/// Send `n` Backspace presses (e.g. erasing a spoken command word or a
+/// dictated phrase the user asked to delete). No-op for n = 0.
+pub fn send_backspaces(n: usize) {
+    #[cfg(windows)]
+    win::send_backspaces(n);
+    #[cfg(not(windows))]
+    let _ = n;
 }
 
 /// Insert `text` into the focused control. Returns how it was inserted.

@@ -1,4 +1,4 @@
-//! TinyDictation — lightweight fully-offline voice dictation (Windows v0.2).
+//! TinyDictation — lightweight fully-offline voice dictation (Windows v0.3).
 //! Hold Ctrl+Win, speak, release: text lands in the focused app.
 //! Double-tap = hands-free lock, Esc = cancel. See docs/MAGIC.md.
 
@@ -6,7 +6,9 @@ mod asr;
 mod audio;
 mod cleanup;
 mod config;
+mod format;
 mod insert;
+mod singlish;
 #[cfg(windows)]
 mod win_app;
 
@@ -23,6 +25,7 @@ fn main() {
                 fillers: &cfg.fillers,
                 profile: cleanup::Profile::Normal,
                 mode,
+                format_numbers: cfg.format_numbers,
             };
             println!(
                 "{}: {}",
@@ -30,6 +33,16 @@ fn main() {
                 cleanup::apply("um මේක ටයිනීස් සාර් කියලා motor එකක් distop එකේ new line හරි.", &ctx)
             );
         }
+        println!(
+            "singlish: {}",
+            cleanup::to_singlish("මම meeting එකට යනවා, කොහොමද?")
+        );
+        println!(
+            "format: {}",
+            format::format_numbers(
+                "zero seven seven one two three four five six seven, 50 percent, රුපියල් 5000, January first twenty twenty seven"
+            )
+        );
         println!("foreground exe: {}", insert::foreground_exe());
         println!("password focus: {}", insert::focus_is_password());
         println!("stats: {}", config::stats_line());
@@ -55,6 +68,7 @@ fn cli_transcribe(args: &[String]) -> i32 {
     let mut beam = cfg.beam;
     let mut segment = cfg.segment_seconds;
     let mut file: Option<String> = None;
+    let mut write_srt = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -69,6 +83,10 @@ fn cli_transcribe(args: &[String]) -> i32 {
             "--segment" if i + 1 < args.len() => {
                 segment = args[i + 1].parse().unwrap_or(cfg.segment_seconds);
                 i += 2;
+            }
+            "--srt" => {
+                write_srt = true;
+                i += 1;
             }
             other => {
                 file = Some(other.to_string());
@@ -87,6 +105,20 @@ fn cli_transcribe(args: &[String]) -> i32 {
             return 1;
         }
     };
+    if lang == "auto" {
+        match asr::load_lid() {
+            Ok(lid) => {
+                let (detected, prob) = asr::detect_language(&lid, &samples)
+                    .unwrap_or_else(|| ("si".to_string(), 0.0));
+                eprintln!("tinylid detected {detected} p={prob:.2}");
+                lang = detected;
+            }
+            Err(e) => {
+                eprintln!("tinylid: {e}; defaulting to si");
+                lang = "si".to_string();
+            }
+        }
+    }
     let load_start = std::time::Instant::now();
     let engine = match asr::Engine::load(&lang) {
         Ok(e) => e,
@@ -105,6 +137,14 @@ fn cli_transcribe(args: &[String]) -> i32 {
         segment
     );
     let opts = asr::SessionOpts { beam, low_cpu: cfg.low_cpu };
+    if write_srt {
+        let pieces = engine.transcribe_timed(&samples, opts, &cfg.vocabulary);
+        let srt_path = std::path::Path::new(&file).with_extension("srt");
+        match std::fs::write(&srt_path, asr::to_srt(&pieces)) {
+            Ok(()) => eprintln!("wrote {} ({} cues)", srt_path.display(), pieces.len()),
+            Err(e) => eprintln!("srt write failed: {e}"),
+        }
+    }
     let (text, rtf, segments) = engine.transcribe(&samples, opts, &cfg.vocabulary, segment);
     println!("{text}");
     eprintln!(

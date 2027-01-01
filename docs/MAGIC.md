@@ -1,81 +1,98 @@
 # Magic backlog — convenience features beyond raw transcription
 
 Design rule: every magic must work **fully offline**, add **no account**, and
-keep the app small. Status counts are honest for the Windows v0.2 build.
+keep the app small. Status counts are honest for the Windows v0.3 build.
 
-**Summary: 15 done · 3 partial · 10 todo (28 total)**
+**Summary: 31 done · 1 partial · 2 todo (34 total)**
 
 ## Done
-1. **Hold-to-talk anywhere** — hold `Ctrl+Win`, speak, release; text lands in
-   the focused input of any app. Double-tap for hands-free lock, `Esc` cancels.
-2. **Live pill overlay (v0.2 redesign)** — 680px, auto-height 2–6 rows,
-   rounded translucent, Nirmala UI, waveform bars, language + mode badges,
-   timer + word count, lock indicator, double-buffered (no flicker),
-   committed text solid / live tail dimmed, never steals focus, DPI aware.
-3. **Long dictation never loses text (v0.2)** — sessions rotate every 60 s
-   at sentence boundaries into durable segments; accumulated text is
-   written to a crash-safe draft every 2 s and recovered into History on
-   next start; history is saved *before* insert, and a failed insert copies
-   the text to the clipboard instead of dropping it.
-4. **Preloaded resident model (v0.2)** — Sinhala loads at startup
-   (`preload: si|en|both|none`), tray tooltip shows Ready; dictation
-   starts instantly, mic audio buffers during session spin-up so early
-   words don't clip.
-5. **Raw / Clean / Meaning modes (v0.2)** — tray-switchable. Meaning
-   recreates intent rule-based: mishearing phrases (`ටයිනීස් සාර්`→TinyASR,
-   `motor එක`→model එක), self-corrections ("Tuesday, wait no, Friday" →
-   Friday), repeated-word removal, paragraph polish, capitalisation.
-   Honest limit: no local LLM rewrite yet (see below).
-6. **Correction dictionary + quick-add (v0.2)** — seeded loanword fixes,
-   expanded seed list merged into existing configs; tray
-   "Add correction…" dialog teaches a word (also added to vocabulary).
-7. **Vocabulary biasing (v0.2)** — dictionary values + `vocabulary` list are
-   fed to TinyASR context biasing, so names/jargon are heard right, not
-   only fixed afterwards.
-8. **Voice commands** — "new line / අලුත් පේළිය", "new paragraph / අලුත් ඡේදය",
-   "delete that / ඒක මකන්න" (drops the last sentence of this dictation).
-9. **Snippets** — say a trigger phrase, get the expansion (email, thanks, …).
-   Editable JSON.
-10. **Filler removal + tidy** — um/uh removed, spacing/punctuation cleaned.
-11. **Per-app profiles** — terminal/VS Code = exact mode (no cleanup),
-    chat apps = casual (no trailing period), everything else normal.
-12. **Per-app language memory** — exe→language remembered after each
-    dictation and applied automatically next time in that app.
-13. **Local history** — last 200 dictations (text only, audio never stored),
-    re-copy from tray menu. Words/time-saved stats in tray menu.
-14. **Clipboard-safe paste** — previous clipboard text saved and restored
-    (restore delay scales with text length for slow apps); Unicode typing
-    fallback; refuses password fields (best-effort detection).
-15. **Speed (v0.2)** — beam 2 + low-CPU greedy mid-sentence re-decodes,
-    320 ms audio blocks, coalesced UI updates: ~3.3× realtime on the
-    reference i7 (v0.1: ~1.9×), smoother partials.
+1. **Hold-to-talk anywhere** — hold the shortcut, speak, release; text lands
+   in the focused input of any app. Double-tap for hands-free lock, `Esc` cancels.
+2. **Configurable shortcut + recorder (v0.3)** — presets Ctrl+Win (default),
+   Ctrl+Fn, Right Ctrl hold, CapsLock hold, Ctrl+Alt, or a recorded custom
+   chord (Settings → Record shortcut, captures VK + scancode). **Fn-key
+   diagnostic** (Settings → Test Fn key): many laptop Fn keys are
+   firmware-only and never reach Windows; the test shows exactly what the
+   keyboard emits, logs it to `data/debug.log`, and if Fn does emit a code it
+   is saved and Ctrl+Fn becomes available automatically. Ctrl+Win always
+   remains as fallback. Normal typing is never broken (only chord keys that
+   would trigger OS actions are swallowed).
+3. **History window (v0.3)** — tray click or `Ctrl+Alt+H`: searchable list
+   (time, language, app, mode, word count, recovered-draft marker), full
+   text view, Copy, Re-insert into the previous app, Delete, Export .txt.
+   After each dictation the pill confirms "✓ Inserted · N words · in History"
+   so text never just disappears from view. Persists across restarts
+   (last 500, text only, audio never stored).
+4. **Acrylic blur UI (v0.3)** — DWM system backdrop (acrylic) + rounded
+   corners + dark mode on pill/History/Settings/onboarding, accent-policy
+   acrylic on the layered pill, fade in/out animation, Nirmala UI typography.
+   Pill still never steals focus.
+5. **Live pill overlay** — 680px, auto-height 2–6 rows, waveform bars,
+   language + mode badges, timer + word count, lock indicator,
+   committed text solid / live tail dimmed, DPI aware.
+6. **Long dictation never loses text** — sessions rotate every 60 s at
+   sentence boundaries into durable segments; crash-safe draft every 2 s
+   recovered into History on next start; history saved *before* insert;
+   failed insert copies text to clipboard.
+7. **Preloaded resident model** — Sinhala loads at startup
+   (`preload: si|en|both|none`, cycle in Settings), tray tooltip shows Ready.
+8. **Raw / Clean / Meaning modes** — Meaning recreates intent rule-based:
+   mishearing phrases, self-corrections, repeated words, paragraph polish.
+   Honest limit: no local LLM rewrite (see below).
+9. **Correction dictionary + quick-add** — seeded loanword fixes; tray/Settings
+   "Add correction…" teaches a word (also added to vocabulary).
+10. **Dictionary auto-learn (v0.3)** — edit a dictation in History and
+    "Save edit (learn)": word-level corrections become dictionary entries +
+    vocabulary automatically.
+11. **Vocabulary biasing** — dictionary values + `vocabulary` list fed to
+    TinyASR context biasing (dictation and file transcription).
+12. **Voice commands** — "new line / අලුත් පේළිය", "new paragraph / අලුත් ඡේදය",
+    "delete that / ඒක මකන්න".
+13. **Send-on-command (v0.3, opt-in)** — end with "send it / යවන්න" to press
+    Enter, only in configured chat apps, off by default.
+14. **Snippets** — say a trigger phrase, get the expansion. Editable JSON.
+15. **Filler removal + tidy.**
+16. **Per-app profiles** — terminal/VS Code exact, chat casual, else normal.
+17. **Per-app language memory.**
+18. **Auto language (v0.3)** — tinylid detects සිංහල/English from the first
+    ~2.5 s (buffered, no words lost), badge shows the detected language.
+19. **Singlish Latin output mode (v0.3)** — full Sinhala→Latin transliteration
+    scheme (vowels, vowel signs, hal kirima, clusters, anusvara) with tests;
+    tray/Settings toggle. Speak Sinhala, get "mama heta enawa".
+20. **Whisper/quiet mode (v0.3)** — adaptive mic auto-gain (target level,
+    fast attack/slow release, soft limiter) + manual gain setting.
+21. **Number/date/phone formatting (v0.3)** — spoken digit runs (English +
+    Sinhala digit words) → digits, 10-digit → `077 123 4567`, money →
+    `Rs. 5,000`, percent → `50%`, spoken dates → `2027-01-01`.
+22. **File / meeting transcription (v0.3)** — tray/Settings file picker;
+    wav directly, mp3/mp4/m4a/flac/ogg via ffmpeg if present (clear error
+    otherwise); writes `.txt` + `.srt` with word timestamps beside the
+    source and records it in History.
+23. **First-run onboarding (v0.3)** — real flow: how it works, microphone
+    test with level, try-it dictation box. Reopenable from Settings.
+24. **Mouse-button trigger (v0.3, opt-in)** — hold side mouse button
+    (XButton1, configurable) to talk.
+25. **Encrypted history (v0.3, opt-in)** — DPAPI encryption at rest bound to
+    this Windows user; toggle in Settings rewrites the file either way.
+26. **Undo last dictation (v0.3)** — `Ctrl+Alt+Z` / tray: backspaces exactly
+    what was inserted if still in the same app and recent; otherwise copies
+    it to the clipboard instead of deleting the wrong thing.
+27. **Start with Windows (v0.3, opt-in)** — HKCU Run key toggle.
+28. **Pause/resume (v0.3)** — tray + Settings; hook passes everything through.
+29. **Mic device picker (v0.3)** — Settings dropdown of input devices.
+30. **Sound cues, export history, backup/restore settings (v0.3)** — toggles
+    and buttons in Settings; backups in `config/backups/`.
+31. **Clipboard-safe paste + speed** — clipboard save/restore scaled with
+    length, Unicode typing fallback, password-field refusal;
+    ~3.3× realtime on the reference i7.
 
 ## Partial
-16. **Singlish Latin output mode** — config flag + small common-word
-    transliteration table; full Sinhala→Latin scheme still needed.
-17. **Whisper/quiet mode** — mic gain setting exists; automatic gain based on
-    measured level is not implemented.
-18. **Auto language (si/en)** — manual tray switch + per-app memory work;
-    `tinylid` automatic detection per utterance is the next step.
+32. **Auto-update check** — start-on-login is done; signed auto-update needs a
+    release/signing pipeline that doesn't exist yet, so no fake updater.
 
 ## Todo
-19. **Dictionary auto-learn** — detect a correction made right after
-    dictation and offer to remember it (quick-add dialog exists; the
-    automatic detection is the remaining piece).
-20. **File / meeting transcription** — drag a wav/mp3 in, get text + `.srt`
-    subtitles with word timestamps (TinyASR file API supports this).
-21. **First-run onboarding tour** — 60-second guided setup: mic test, try the
-    hotkey in a sandbox box, pick languages. (No dummy screens; real flow.)
-22. **Mouse-button trigger** — hold a side mouse button to talk.
-23. **Send-on-command** — say "send it / යවන්න" to press Enter in chat apps
-    (per-app opt-in only).
-24. **Number/date/phone formatting** — "zero seven seven…" → `077…`,
-    spoken dates → `2027-01-01`, money, percentages.
-25. **Encrypted history** — optional passphrase/DPAPI encryption at rest.
-26. **Undo last dictation** — hotkey removes exactly what was just inserted.
-27. **Start with Windows** toggle + auto-update check (opt-in, signed).
-28. **Android IME keyboard** then **Mac menu-bar app** — same Rust core,
-    platform shells (in that order, per Thenura).
+33. **Android IME keyboard** — same Rust core, platform shell (next platform).
+34. **Mac menu-bar app** — after Android, per Thenura.
 
 ## Explicitly not doing (for now)
 - Cloud LLM cleanup (Wispr-style rewriting): breaks offline/privacy promise.
