@@ -2,6 +2,7 @@
 //! Hold Ctrl+Win, speak, release: text lands in the focused app.
 //! Double-tap = hands-free lock, Esc = cancel. See docs/MAGIC.md.
 
+mod ai;
 mod asr;
 mod audio;
 mod cleanup;
@@ -19,7 +20,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() > 1 && args[1] == "selftest" {
         let cfg = config::load();
-        for mode in [cleanup::Mode::Raw, cleanup::Mode::Clean, cleanup::Mode::Meaning] {
+        for mode in [cleanup::Mode::Raw, cleanup::Mode::Clean, cleanup::Mode::Meaning, cleanup::Mode::AiMeaning] {
             let ctx = cleanup::Cleanup {
                 dictionary: &cfg.dictionary,
                 snippets: &cfg.snippets,
@@ -49,12 +50,56 @@ fn main() {
         println!("stats: {}", config::stats_line());
         return;
     }
+    if args.len() > 1 && (args[1] == "ai-status" || args[1] == "ai-polish") {
+        // Terminal check for AI Meaning setup (no key ever printed).
+        let cfg = config::load();
+        let settings = ai::AiSettings {
+            provider: cfg.ai_provider.clone(),
+            base_url: cfg.ai_base_url.clone(),
+            model: cfg.ai_model.clone(),
+            api_key: config::ai_api_key(&cfg).unwrap_or_default(),
+            timeout_secs: cfg.ai_timeout_secs,
+        };
+        let preset = settings.preset();
+        println!(
+            "provider={} ({}) base={} model={} key_saved={} cleanup_mode={}",
+            preset.id,
+            if preset.local { "local/offline" } else { "cloud BYOK" },
+            cfg.ai_base_url,
+            cfg.ai_model,
+            config::has_ai_api_key(&cfg),
+            cfg.cleanup_mode
+        );
+        if args[1] == "ai-status" {
+            match ai::list_models(&settings, std::time::Duration::from_secs(10)) {
+                Ok(models) => println!("connected: {} model(s): {}", models.len(), models.join(", ")),
+                Err(e) => println!("not connected: {e}"),
+            }
+            return;
+        }
+        let text = args[2..].join(" ");
+        if text.trim().is_empty() {
+            eprintln!("usage: tinydictation ai-polish <text to polish>");
+            std::process::exit(2);
+        }
+        let system = ai::build_system_prompt(&cfg.dictionary, &cfg.vocabulary, &cfg.output_mode);
+        let started = std::time::Instant::now();
+        let (out, applied, note) = ai::polish_with_fallback(&settings, &system, &text);
+        println!("{out}");
+        eprintln!(
+            "ai_applied={applied} latency_ms={}{}",
+            started.elapsed().as_millis(),
+            note.map(|n| format!(" note={n}")).unwrap_or_default()
+        );
+        return;
+    }
     if args.len() > 1 && args[1] == "transcribe" {
         std::process::exit(cli_transcribe(&args[2..]));
     }
     if args.len() > 1 && (args[1] == "--help" || args[1] == "-h") {
         println!("tinydictation [--dashboard]    run the tray app (hold Ctrl+Win to dictate)");
         println!("tinydictation transcribe [--lang si|en] [--beam N] [--segment S] <file.wav>");
+        println!("tinydictation ai-status | ai-polish <text>   check AI Meaning provider");
         return;
     }
     #[cfg(windows)]

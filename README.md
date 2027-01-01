@@ -10,7 +10,7 @@ Messenger / dkaraush, Apache-2.0) — tiny INT4 speech models that run
 fast on an ordinary laptop CPU. The app itself is a ~2.5 MB native
 Rust tray app (no Electron).
 
-> Status: early (v0.4.3 prerelease). Windows first; Android IME
+> Status: early (v0.5.0 prerelease). Windows first; Android IME
 > and Mac are on the roadmap, sharing the same Rust core.
 
 <!-- Screenshots: TODO add docs/screenshots/pill.png, history.png, settings.png
@@ -24,7 +24,8 @@ Rust tray app (no Electron).
   hands-free lock, `Esc` cancels.
 - **Sinhala / Singlish / English**: Sinhala script output, Singlish
   Latin output, English, or **Auto** language detection (tinylid).
-- **Cleanup modes**: Raw / Clean / **Meaning** (default) — correction
+- **Cleanup modes**: Raw / Clean / **Meaning** (default, fully offline) /
+  **AI Meaning ✨** (opt-in LLM polish) — correction
   dictionary that learns from your edits, filler removal, voice
   commands ("new line", "delete that"), snippets ("my email" →
   your address), self-correction handling ("Tuesday, wait no, Friday"
@@ -38,12 +39,32 @@ Rust tray app (no Electron).
 - Per-app profiles and per-app language, mic picker + whisper
   auto-gain, start-with-Windows, onboarding guide.
 
+## AI Meaning polish (opt-in, off by default)
+
+Meaning mode is rule-based and fully offline. If you want a real LLM
+to fix mishearings, open **AI Polish** in the dashboard and pick:
+
+- **Local (fully offline)**: Ollama (`ollama pull qwen3:4b`
+  recommended), LM Studio, llama.cpp server, Jan, GPT4All, LocalAI,
+  KoboldCpp — **Detect local providers** finds what's running.
+- **Cloud, bring your own key**: OpenAI, Google Gemini, Anthropic
+  Claude, Groq, OpenRouter, DeepSeek, Mistral, Together, xAI, or any
+  custom OpenAI-compatible endpoint. Keys are DPAPI-encrypted for
+  your Windows user, never logged.
+
+Then enable **AI Meaning**. Rules run first, the LLM polishes in the
+same language/script (Sinhala stays Sinhala, Singlish stays
+Singlish), and any error/timeout silently falls back to the Meaning
+result. Terminal check: `tinydictation ai-status`.
+
 ## Privacy
 
 Recognition runs 100% on-device. Audio is never stored or uploaded;
 history keeps only final text, locally (last 500). No account, no
-telemetry, no network calls in the app. Models download once at
-install/build time.
+telemetry. **By default the app makes no network calls.** The only
+exception is opt-in AI Meaning: local providers stay on your PC;
+cloud providers receive the dictated *text* (never audio) with your
+own API key. Models download once at install/build time.
 
 ## Install (users)
 

@@ -14,7 +14,7 @@
 //! transcription with SRT, start-on-login, pause, sound cues, mic picker,
 //! DPAPI-encrypted history toggle, backup/restore.
 
-use crate::{asr, audio, cleanup, config, hook_logic, insert};
+use crate::{ai, asr, audio, cleanup, config, hook_logic, insert};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -68,6 +68,7 @@ const ID_QUIT: usize = 106;
 const ID_MODE_RAW: usize = 107;
 const ID_MODE_CLEAN: usize = 108;
 const ID_MODE_MEANING: usize = 109;
+const ID_MODE_AI: usize = 120;
 const ID_ADD_CORRECTION: usize = 110;
 const ID_SETTINGS: usize = 111;
 const ID_TRANSCRIBE_FILE: usize = 112;
@@ -148,11 +149,26 @@ enum UiEvent {
     Detected { lang: String, prob: f32 },
     FileDone { txt_path: String, words: usize },
     MicTest { peak: f32, ok: bool, msg: String },
+    /// AI polish finished on a worker thread; insert now (UI thread).
+    AiFinal {
+        session: u64,
+        text: String,
+        lang: String,
+        app: String,
+        send: bool,
+        ai_applied: bool,
+        ai_provider: String,
+        note: Option<String>,
+        latency_ms: u128,
+    },
+    /// AI settings async result (test/fetch/detect) for the dashboard.
+    AiStatus { msg: String, rebuild: bool },
 }
 
 struct State {
     cfg: config::Config,
     cmd_tx: Option<Sender<Cmd>>,
+    ui_tx: Option<Sender<UiEvent>>,
     ui_rx: Option<Receiver<UiEvent>>,
     pill_solid: String,
     pill_tail: String,
@@ -224,6 +240,9 @@ static PILL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 static WORKER_BUSY: AtomicBool = AtomicBool::new(true);
 static TAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static AI_MODELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static AI_DETECTED: Mutex<Vec<ai::Detected>> = Mutex::new(Vec::new());
+static AI_LAST_STATUS: Mutex<String> = Mutex::new(String::new());
 
 fn preset_id(name: &str) -> u8 {
     match name {
@@ -416,6 +435,8 @@ pub fn run(show_dashboard: bool) {
             mode: String::new(),
             recovered: true,
             words: 0,
+            ai_applied: false,
+            ai_provider: String::new(),
         });
     });
     sync_hook_config(&cfg);
@@ -423,11 +444,13 @@ pub fn run(show_dashboard: bool) {
     let preload = cfg.preload_langs();
     let (cmd_tx, cmd_rx) = channel::<Cmd>();
     let (ui_tx, ui_rx) = channel::<UiEvent>();
+    let ui_tx_state = ui_tx.clone();
     std::thread::spawn(move || worker(cmd_rx, ui_tx, preload));
 
     *STATE.lock().unwrap() = Some(State {
         cfg,
         cmd_tx: Some(cmd_tx),
+        ui_tx: Some(ui_tx_state),
         ui_rx: Some(ui_rx),
         pill_solid: String::new(),
         pill_tail: String::new(),
@@ -1060,6 +1083,8 @@ fn transcribe_file(
         mode: "file".to_string(),
         recovered: false,
         words,
+        ai_applied: false,
+        ai_provider: String::new(),
     });
     Ok((txt_path.to_string_lossy().to_string(), words))
 }
@@ -2210,6 +2235,24 @@ fn drain_ui_events() {
                 }
             }
             UiEvent::Final { session_id, raw, lang, app } => finish_dictation(session_id, raw, lang, app),
+            UiEvent::AiFinal { session, text, lang, app, send, ai_applied, ai_provider, note, latency_ms } => {
+                debug_log(&format!(
+                    "ai_polish session={session} provider={ai_provider} applied={ai_applied} latency_ms={latency_ms} words={}",
+                    text.split_whitespace().count()
+                ));
+                insert_final(session, text, lang, app, send, "ai_meaning".into(), ai_applied, ai_provider, note);
+            }
+            UiEvent::AiStatus { msg, rebuild } => {
+                *AI_LAST_STATUS.lock().unwrap() = msg.clone();
+                let dash = DASH_HWND.load(Ordering::SeqCst);
+                if dash != 0 {
+                    let hwnd = unsafe { HWND(dash as *mut _) };
+                    if rebuild && DASH_PAGE.load(Ordering::SeqCst) == 6 {
+                        rebuild_dashboard(hwnd);
+                    }
+                    dash_status(hwnd, &msg);
+                }
+            }
         }
     }
     if dirty {
@@ -2235,7 +2278,7 @@ fn finish_dictation(session: u64, raw: String, lang: String, app: String) {
         "final session={session} lang={lang} app={app} raw_words={}",
         raw.split_whitespace().count()
     ));
-    let (text, method, send, mode_name) = {
+    let (text, send, mode_name, ai_job) = {
         let guard = STATE.lock().unwrap();
         let Some(state) = guard.as_ref() else { return };
         let profile = match state.cfg.app_profiles.get(&app).map(|s| s.as_str()) {
@@ -2258,12 +2301,27 @@ fn finish_dictation(session: u64, raw: String, lang: String, app: String) {
         let send = send_cmd
             && state.cfg.send_on_command
             && state.cfg.send_apps.iter().any(|a| a.eq_ignore_ascii_case(&app));
-        (
-            cleaned,
-            state.cfg.insert_method.clone(),
-            send,
-            state.cfg.cleanup_mode.clone(),
-        )
+        let ai_job = if state.cfg.cleanup_mode == "ai_meaning"
+            && profile != cleanup::Profile::Exact
+            && !cleaned.trim().is_empty()
+        {
+            let settings = ai::AiSettings {
+                provider: state.cfg.ai_provider.clone(),
+                base_url: state.cfg.ai_base_url.clone(),
+                model: state.cfg.ai_model.clone(),
+                api_key: config::ai_api_key(&state.cfg).unwrap_or_default(),
+                timeout_secs: state.cfg.ai_timeout_secs,
+            };
+            let system = ai::build_system_prompt(
+                &state.cfg.dictionary,
+                &state.cfg.vocabulary,
+                &state.cfg.output_mode,
+            );
+            Some((settings, system))
+        } else {
+            None
+        };
+        (cleaned, send, state.cfg.cleanup_mode.clone(), ai_job)
     };
 
     if text.trim().is_empty() {
@@ -2273,6 +2331,43 @@ fn finish_dictation(session: u64, raw: String, lang: String, app: String) {
         pill_message("🎙 Didn't catch that — hold the shortcut and speak a little longer");
         return;
     }
+    if let Some((settings, system)) = ai_job {
+        let provider = settings.provider.clone();
+        if let Some(state) = STATE.lock().unwrap().as_mut() {
+            state.pill_solid = text.clone();
+            state.pill_tail.clear();
+            state.pill_status = format!("✨ Polishing… ({})", ai::preset(&provider).label);
+            state.confirm = true;
+        }
+        show_pill(true);
+        repaint_pill();
+        let ui_tx = STATE.lock().unwrap().as_ref().and_then(|st| st.ui_tx.clone());
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            let (final_text, applied, note) = ai::polish_with_fallback(&settings, &system, &text);
+            if let Some(tx) = ui_tx {
+                let _ = tx.send(UiEvent::AiFinal {
+                    session, text: final_text, lang, app, send,
+                    ai_applied: applied, ai_provider: provider, note,
+                    latency_ms: started.elapsed().as_millis(),
+                });
+                notify_ui();
+            }
+        });
+        return;
+    }
+    insert_final(session, text, lang, app, send, mode_name, false, String::new(), None);
+}
+
+/// History + insert for a finished dictation (rule or AI-polished).
+/// Called exactly once per session (insert gate in finish_dictation).
+#[allow(clippy::too_many_arguments)]
+fn insert_final(
+    session: u64, text: String, lang: String, app: String, send: bool,
+    mode_name: String, ai_applied: bool, ai_provider: String, ai_note: Option<String>,
+) {
+    let method = STATE.lock().unwrap().as_ref()
+        .map(|s| s.cfg.insert_method.clone()).unwrap_or_else(|| "paste".into());
     let words = text.split_whitespace().count();
     // History FIRST, insert second: even if insert fails, the dictation
     // exists in history and on the clipboard — it can never just vanish.
@@ -2284,6 +2379,8 @@ fn finish_dictation(session: u64, raw: String, lang: String, app: String) {
         mode: mode_name,
         recovered: false,
         words,
+        ai_applied,
+        ai_provider: ai_provider.clone(),
     });
     config::clear_draft();
     {
@@ -2295,7 +2392,13 @@ fn finish_dictation(session: u64, raw: String, lang: String, app: String) {
             }
             state.pill_solid = text.clone();
             state.pill_tail.clear();
-            state.pill_status = format!("✓ Inserted · {words} words · in History (Ctrl+Alt+H)");
+            state.pill_status = if ai_applied {
+                format!("✨ AI polished · {words} words · in History (Ctrl+Alt+H)")
+            } else if let Some(note) = &ai_note {
+                format!("✓ Inserted · {words} words · AI polish skipped: {note}")
+            } else {
+                format!("✓ Inserted · {words} words · in History (Ctrl+Alt+H)")
+            };
             state.confirm = true;
             state.last_final = text.clone();
             state.words = words;
@@ -2335,7 +2438,7 @@ fn finish_dictation(session: u64, raw: String, lang: String, app: String) {
             if sound {
                 sound_cue(660);
             }
-            schedule_hide_pill(1800);
+            schedule_hide_pill(if ai_note.is_some() { 4500 } else { 1800 });
         }
         Err(err) => {
             let copied = insert::copy_to_clipboard(&text);
@@ -2440,6 +2543,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     item(ID_OUTPUT_NATIVE, check(output == "native", "Output: සිංහල script"));
     item(ID_OUTPUT_SINGLISH, check(output == "singlish", "Output: Singlish (Latin)"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    item(ID_MODE_AI, check(mode == "ai_meaning", "AI Meaning ✨ (opt-in LLM polish)"));
     item(ID_MODE_MEANING, check(mode == "meaning", "Meaning ✦ (recreate what I meant)"));
     item(ID_MODE_CLEAN, check(mode == "clean", "Clean"));
     item(ID_MODE_RAW, check(mode == "raw", "Raw (verbatim)"));
@@ -2485,10 +2589,11 @@ fn handle_menu(hwnd: HWND, id: usize) {
             let out = if id == ID_OUTPUT_NATIVE { "native" } else { "singlish" };
             with_cfg(|cfg| cfg.output_mode = out.to_string());
         }
-        ID_MODE_RAW | ID_MODE_CLEAN | ID_MODE_MEANING => {
+        ID_MODE_RAW | ID_MODE_CLEAN | ID_MODE_MEANING | ID_MODE_AI => {
             let mode = match id {
                 ID_MODE_RAW => "raw",
                 ID_MODE_CLEAN => "clean",
+                ID_MODE_AI => "ai_meaning",
                 _ => "meaning",
             };
             with_cfg(|cfg| cfg.cleanup_mode = mode.to_string());
@@ -3853,8 +3958,8 @@ unsafe extern "system" fn onboarding_proc(hwnd: HWND, msg: u32, wparam: WPARAM, 
 // Home / History / Dictionary / Snippets / Shortcuts / Settings /
 // About. Close hides to tray; tray click / desktop shortcut reopen it.
 
-const DASH_PAGES: [&str; 7] = [
-    "Home", "History", "Dictionary", "Snippets", "Shortcuts", "Settings", "About",
+const DASH_PAGES: [&str; 8] = [
+    "Home", "History", "Dictionary", "Snippets", "Shortcuts", "Settings", "AI Polish", "About",
 ];
 const ID_NAV_BASE: usize = 700; // +page
 const ID_D_STATUS: usize = 799;
@@ -3864,8 +3969,8 @@ const ID_D_MIC_LEVEL: usize = 721;
 const ID_D_MIC_TEST: usize = 722;
 const ID_D_RECENT: usize = 723;
 const ID_D_LANG_BASE: usize = 730; // si/en/auto
-const ID_D_MODE_BASE: usize = 733; // raw/clean/meaning
-const ID_D_OUT_BASE: usize = 736; // native/singlish
+const ID_D_MODE_BASE: usize = 733; // raw/clean/meaning/ai_meaning
+const ID_D_OUT_BASE: usize = 737; // native/singlish (733..736 = modes)
 const ID_D_HIST_SEARCH: usize = 740;
 const ID_D_HIST_LIST: usize = 741;
 const ID_D_HIST_DETAIL: usize = 742;
@@ -3938,7 +4043,7 @@ fn open_dashboard(page: u8) {
         };
         debug_log("dashboard window created");
         DASH_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
-        DASH_PAGE.store(page.min(6), Ordering::SeqCst);
+        DASH_PAGE.store(page.min(7), Ordering::SeqCst);
         SetTimer(hwnd, TIMER_DASH, 120, None);
         rebuild_dashboard(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -4029,6 +4134,7 @@ fn rebuild_dashboard(hwnd: HWND) {
         3 => build_snippets_page(hwnd),
         4 => build_shortcuts_page(hwnd),
         5 => build_settings_page(hwnd),
+        6 => build_ai_page(hwnd),
         _ => build_about_page(hwnd),
     }
     unsafe {
@@ -4110,6 +4216,7 @@ fn dash_cards(page: u8) -> Vec<(i32, i32, i32, i32)> {
         ],
         4 => vec![(248, 84, 800, 300), (248, 396, 800, 150), (248, 558, 800, 134)],
         5 => vec![(248, 84, 800, 330), (248, 426, 800, 150), (248, 588, 800, 104)],
+        6 => vec![(248, 84, 800, 608)],
         _ => vec![(248, 84, 800, 608)],
     }
 }
@@ -4153,9 +4260,11 @@ fn build_home(hwnd: HWND, try_text: &str) {
         dash_btn(hwnd, ID_D_LANG_BASE + i, label, 380 + i as i32 * 118, 188, 110, false, i == lang_sel);
     }
     dash_label(hwnd, "Cleanup", 272, 238, 110, 22, 0, true);
-    let mode_sel = match cfg.cleanup_mode.as_str() { "raw" => 0, "clean" => 1, _ => 2 };
-    for (i, label) in ["Raw", "Clean", "Meaning ✦"].iter().enumerate() {
-        dash_btn(hwnd, ID_D_MODE_BASE + i, label, 380 + i as i32 * 118, 232, 110, false, i == mode_sel);
+    let mode_sel = match cfg.cleanup_mode.as_str() {
+        "raw" => 0, "clean" => 1, "ai_meaning" => 3, _ => 2
+    };
+    for (i, label) in ["Raw", "Clean", "Meaning ✦", "AI Meaning ✨"].iter().enumerate() {
+        dash_btn(hwnd, ID_D_MODE_BASE + i, label, 380 + i as i32 * 162, 232, 154, false, i == mode_sel);
     }
     // Try-it box.
     dash_heading(hwnd, "Try dictation", 272, 316, 300);
@@ -4195,9 +4304,8 @@ fn build_home(hwnd: HWND, try_text: &str) {
         }
     }
     let out_sel = if cfg.output_mode == "singlish" { 1 } else { 0 };
-    dash_label(hwnd, "Output script", 748, 194, 276, 22, 0, true);
-    dash_btn(hwnd, ID_D_OUT_BASE, "සිංහල script", 748, 232, 134, false, out_sel == 0);
-    dash_btn(hwnd, ID_D_OUT_BASE + 1, "Singlish", 890, 232, 134, false, out_sel == 1);
+    dash_btn(hwnd, ID_D_OUT_BASE, "සිංහල script", 748, 188, 134, false, out_sel == 0);
+    dash_btn(hwnd, ID_D_OUT_BASE + 1, "Singlish", 890, 188, 134, false, out_sel == 1);
 }
 
 fn build_history_page(hwnd: HWND) {
@@ -4442,14 +4550,271 @@ fn build_settings_page(hwnd: HWND) {
     {
         dash_btn(hwnd, ID_D_ACT_BASE + i, label, 272 + (i % 3) as i32 * 256, 600 + (i / 3) as i32 * 44, 248, false, false);
     }
-    dash_label(hwnd, "", 272, 560, 752, 22, ID_D_STATUS, true);
+    dash_btn(hwnd, ID_D_AI_OPEN, "AI Polish settings ✨ →", 776, 552, 248, false, false);
+    dash_label(hwnd, "", 272, 560, 490, 22, ID_D_STATUS, true);
 }
 
+// ---------- AI Polish page (v0.5) ----------
+
+const ID_D_AI_PROVIDER: usize = 800;
+const ID_D_AI_BASE: usize = 801;
+const ID_D_AI_MODEL: usize = 802;
+const ID_D_AI_FETCH: usize = 803;
+const ID_D_AI_MODELS: usize = 804;
+const ID_D_AI_KEY: usize = 805;
+const ID_D_AI_SAVE: usize = 806;
+const ID_D_AI_CLEAR_KEY: usize = 807;
+const ID_D_AI_TEST: usize = 808;
+const ID_D_AI_DETECT: usize = 809;
+const ID_D_AI_DETECTED: usize = 810;
+const ID_D_AI_USE_DETECTED: usize = 811;
+const ID_D_AI_ENABLE: usize = 812;
+const ID_D_AI_DISABLE: usize = 813;
+const ID_D_AI_TIMEOUT: usize = 814;
+const ID_D_AI_OPEN: usize = 815;
+
+fn ai_settings_from_cfg(cfg: &config::Config) -> ai::AiSettings {
+    ai::AiSettings {
+        provider: cfg.ai_provider.clone(),
+        base_url: cfg.ai_base_url.clone(),
+        model: cfg.ai_model.clone(),
+        api_key: config::ai_api_key(cfg).unwrap_or_default(),
+        timeout_secs: cfg.ai_timeout_secs,
+    }
+}
+
+fn combo_sel(hwnd: HWND, id: usize) -> i32 {
+    unsafe {
+        GetDlgItem(hwnd, id as i32)
+            .map(|c| SendMessageW(c, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as i32)
+            .unwrap_or(-1)
+    }
+}
+
+fn ai_edit_text(hwnd: HWND, id: usize) -> String {
+    unsafe {
+        GetDlgItem(hwnd, id as i32)
+            .map(|e| get_text(e, 4096))
+            .unwrap_or_default()
+    }
+}
+
+fn set_edit_text(hwnd: HWND, id: usize, text: &str) {
+    unsafe {
+        if let Ok(e) = GetDlgItem(hwnd, id as i32) {
+            set_text(e, text);
+        }
+    }
+}
+
+fn dash_combo(hwnd: HWND, id: usize, items: &[String], sel: usize, x: i32, y: i32, w: i32) {
+    let combo = make_child_ex(
+        hwnd, "COMBOBOX", "", WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+        x, y, w, 260, id, "Segoe UI Variable Text", 10, 400,
+    );
+    unsafe {
+        for item in items {
+            SendMessageW(combo, CB_ADDSTRING, WPARAM(0), LPARAM(wide(item).as_ptr() as isize));
+        }
+        if !items.is_empty() {
+            SendMessageW(combo, CB_SETCURSEL, WPARAM(sel.min(items.len() - 1)), LPARAM(0));
+        }
+    }
+}
+
+/// Read the AI page fields into config and save. A non-empty key field
+/// is DPAPI-encrypted here and cleared; it is never logged or shown.
+fn save_ai_from_page(hwnd: HWND) -> Result<String, String> {
+    let sel = combo_sel(hwnd, ID_D_AI_PROVIDER);
+    let preset = ai::PRESETS
+        .get(sel.max(0) as usize)
+        .copied()
+        .unwrap_or(ai::PRESETS[0]);
+    let base = ai_edit_text(hwnd, ID_D_AI_BASE).trim().to_string();
+    let model = ai_edit_text(hwnd, ID_D_AI_MODEL).trim().to_string();
+    let timeout: u64 = ai_edit_text(hwnd, ID_D_AI_TIMEOUT)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    let key = ai_edit_text(hwnd, ID_D_AI_KEY);
+    let mut guard = STATE.lock().unwrap();
+    let Some(state) = guard.as_mut() else {
+        return Err("app state unavailable".into());
+    };
+    state.cfg.ai_provider = preset.id.to_string();
+    state.cfg.ai_base_url = if base.is_empty() {
+        preset.base_url.to_string()
+    } else {
+        base
+    };
+    state.cfg.ai_model = model;
+    state.cfg.ai_timeout_secs = timeout;
+    let mut note = String::new();
+    if !key.trim().is_empty() {
+        config::set_ai_api_key(&mut state.cfg, &key)?;
+        note = " · API key saved (DPAPI-encrypted)".into();
+    }
+    config::save(&state.cfg);
+    drop(guard);
+    set_edit_text(hwnd, ID_D_AI_KEY, "");
+    Ok(format!("✓ AI settings saved: {}{note}", preset.label))
+}
+
+fn ai_spawn<F>(work: F)
+where
+    F: FnOnce() -> (String, bool) + Send + 'static,
+{
+    let ui_tx = STATE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|s| s.ui_tx.clone());
+    std::thread::spawn(move || {
+        let (msg, rebuild) = work();
+        if let Some(tx) = ui_tx {
+            let _ = tx.send(UiEvent::AiStatus { msg, rebuild });
+            notify_ui();
+        }
+    });
+}
+
+fn build_ai_page(hwnd: HWND) {
+    let Some(cfg) = dash_cfg() else { return };
+    let preset = ai::preset(&cfg.ai_provider);
+    let enabled = cfg.cleanup_mode == "ai_meaning";
+    dash_heading(
+        hwnd,
+        if enabled {
+            "AI Meaning ✨ is ON — Meaning rules + LLM polish"
+        } else {
+            "AI Meaning ✨ (opt-in, off by default)"
+        },
+        272, 98, 752,
+    );
+    let privacy = if preset.local {
+        format!(
+            "🔒 {} runs on this PC — fully offline. Nothing leaves your machine.",
+            preset.label
+        )
+    } else {
+        format!(
+            "⚠ Cloud provider: dictated TEXT (never audio) is sent to {} with your own API key. \
+             Meaning mode stays fully offline.",
+            preset.label
+        )
+    };
+    dash_label(hwnd, &privacy, 272, 126, 752, 36, 0, true);
+
+    dash_label(hwnd, "Provider", 272, 170, 110, 22, 0, true);
+    let items: Vec<String> = ai::PRESETS
+        .iter()
+        .map(|p| {
+            if p.local {
+                format!("Local · {} (offline)", p.label)
+            } else {
+                format!("Cloud · {}", p.label)
+            }
+        })
+        .collect();
+    let sel = ai::PRESETS.iter().position(|p| p.id == cfg.ai_provider).unwrap_or(0);
+    dash_combo(hwnd, ID_D_AI_PROVIDER, &items, sel, 390, 164, 634);
+
+    dash_label(hwnd, "Base URL", 272, 210, 110, 22, 0, true);
+    dash_edit(hwnd, ID_D_AI_BASE, &cfg.ai_base_url, 390, 204, 634, 32, false);
+
+    dash_label(hwnd, "Model", 272, 250, 110, 22, 0, true);
+    dash_edit(hwnd, ID_D_AI_MODEL, &cfg.ai_model, 390, 244, 470, 32, false);
+    dash_btn(hwnd, ID_D_AI_FETCH, "Fetch models", 872, 242, 152, false, false);
+
+    dash_label(hwnd, "Models found", 272, 290, 110, 22, 0, true);
+    let models = AI_MODELS.lock().unwrap().clone();
+    if models.is_empty() {
+        dash_combo(
+            hwnd, ID_D_AI_MODELS,
+            &["(click Fetch models / Detect local)".to_string()], 0, 390, 284, 634,
+        );
+    } else {
+        let msel = models.iter().position(|m| m == &cfg.ai_model).unwrap_or(0);
+        dash_combo(hwnd, ID_D_AI_MODELS, &models, msel, 390, 284, 634);
+    }
+
+    let key_label = if config::has_ai_api_key(&cfg) {
+        "API key ✓ saved"
+    } else {
+        "API key"
+    };
+    dash_label(hwnd, key_label, 272, 330, 110, 22, 0, true);
+    // Password-masked edit (ES_PASSWORD = 0x20).
+    make_child_ex(
+        hwnd, "EDIT", "",
+        WS_BORDER | WINDOW_STYLE((ES_AUTOHSCROLL | 0x20) as u32),
+        390, 324, 470, 32, ID_D_AI_KEY, "Segoe UI Variable Text", 10, 400,
+    );
+    dash_btn(hwnd, ID_D_AI_CLEAR_KEY, "Clear key", 872, 322, 152, false, false);
+
+    dash_label(hwnd, "Timeout (s)", 272, 370, 110, 22, 0, true);
+    dash_edit(
+        hwnd, ID_D_AI_TIMEOUT, &cfg.ai_timeout_secs.to_string(),
+        390, 364, 110, 32, false,
+    );
+    dash_label(hwnd, "0 = auto (20 local / 8 cloud)", 512, 370, 300, 22, 0, true);
+    dash_btn(hwnd, ID_D_AI_TEST, "Test connection", 872, 362, 152, false, false);
+
+    dash_btn(hwnd, ID_D_AI_DETECT, "🔍 Detect local providers", 272, 406, 260, false, false);
+    let detected = AI_DETECTED.lock().unwrap().clone();
+    let det_items: Vec<String> = if detected.is_empty() {
+        vec!["(none detected yet — click Detect)".to_string()]
+    } else {
+        detected
+            .iter()
+            .map(|d| {
+                if d.models.is_empty() {
+                    format!("{} — running, no models", d.label)
+                } else {
+                    format!("{} — {}", d.label, d.models.join(", "))
+                }
+            })
+            .collect()
+    };
+    dash_combo(hwnd, ID_D_AI_DETECTED, &det_items, 0, 544, 406, 320);
+    dash_btn(hwnd, ID_D_AI_USE_DETECTED, "Use selected", 872, 406, 152, false, false);
+
+    dash_btn(hwnd, ID_D_AI_SAVE, "Save AI settings", 272, 452, 240, true, false);
+    dash_btn(
+        hwnd, ID_D_AI_ENABLE,
+        if enabled { "✨ AI Meaning is ON" } else { "Enable AI Meaning" },
+        524, 452, 240, false, enabled,
+    );
+    dash_btn(hwnd, ID_D_AI_DISABLE, "Use Meaning (offline)", 776, 452, 248, false, !enabled);
+
+    let mut help = format!(
+        "{}\nModels: {}\n",
+        preset.key_hint, preset.model_hints
+    );
+    if preset.id == "ollama" {
+        help.push_str(
+            "Recommended: ollama pull qwen3:4b  (2.5 GB, multilingual incl. Sinhala). \
+             Sinhala quality varies by model; English/Singlish are strong. \
+             TinyDictation never downloads models without you asking.\n",
+        );
+    }
+    help.push_str(
+        "How it works: Meaning rules run first, then the LLM fixes mishearings in the \
+         same language/script. On any error/timeout the Meaning result is inserted \
+         unchanged (pill says \"AI polish skipped\"). Keys are DPAPI-encrypted for \
+         this Windows user and never logged.",
+    );
+    dash_label(hwnd, &help, 272, 500, 752, 150, 0, true);
+    let last = AI_LAST_STATUS.lock().unwrap().clone();
+    dash_label(hwnd, &last, 272, 664, 752, 22, ID_D_STATUS, true);
+}
+
+
 fn build_about_page(hwnd: HWND) {
-    dash_heading(hwnd, "TinyDictation 0.4.3", 272, 98, 752);
+    dash_heading(hwnd, "TinyDictation 0.5.0", 272, 98, 752);
     dash_label(
         hwnd,
-        "Fully offline voice dictation for සිංහල + English. No cloud, no account, no telemetry; audio is never stored.",
+        "Offline voice dictation for සිංහල + English. No account, no telemetry; audio is never stored. AI Meaning polish is opt-in (AI Polish page): local providers stay fully offline; cloud providers receive dictated text only, with your own API key.",
         272, 130, 752, 44, 0, true,
     );
     let notices = ["THIRD_PARTY_NOTICES.md", "docs/THIRD_PARTY_NOTICES.md", "NOTICE", "docs/NOTICE.md"]
@@ -4552,7 +4917,7 @@ unsafe fn dash_draw_button(dis: &DRAWITEMSTRUCT) {
         (COL_ACCENT_DARK, COL_TEXT)
     } else if hot || pressed {
         (COL_CARD_HOVER, COL_TEXT)
-    } else if id >= ID_NAV_BASE && id < ID_NAV_BASE + 7 {
+    } else if id >= ID_NAV_BASE && id < ID_NAV_BASE + 8 {
         (COL_SIDEBAR, COL_MUTED)
     } else {
         (COL_CARD, COL_TEXT)
@@ -4568,7 +4933,7 @@ unsafe fn dash_draw_button(dis: &DRAWITEMSTRUCT) {
     let _ = DeleteObject(HGDIOBJ(brush.0));
     let _ = DeleteObject(HGDIOBJ(pen.0));
     // Accent bar for the active nav item.
-    if selected && id >= ID_NAV_BASE && id < ID_NAV_BASE + 7 {
+    if selected && id >= ID_NAV_BASE && id < ID_NAV_BASE + 8 {
         let bar_brush = CreateSolidBrush(COL_ACCENT);
         let bar = RECT { left: r.left + scaled(2), top: r.top + scaled(8), right: r.left + scaled(5), bottom: r.bottom - scaled(8) };
         FillRect(dis.hDC, &bar, bar_brush);
@@ -4585,7 +4950,7 @@ unsafe fn dash_draw_button(dis: &DRAWITEMSTRUCT) {
     SetBkMode(dis.hDC, TRANSPARENT);
     SetTextColor(dis.hDC, text_color);
     let mut text_rect = r;
-    if id >= ID_NAV_BASE && id < ID_NAV_BASE + 7 {
+    if id >= ID_NAV_BASE && id < ID_NAV_BASE + 8 {
         text_rect.left += scaled(16);
         let _ = DrawTextW(dis.hDC, &mut buf[..n.max(0) as usize], &mut text_rect,
             DT_LEFT | DT_SINGLELINE | DT_VCENTER);
@@ -4851,7 +5216,7 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
     let page = DASH_PAGE.load(Ordering::SeqCst);
     unsafe {
         match id {
-            x if (ID_NAV_BASE..ID_NAV_BASE + 7).contains(&x) => {
+            x if (ID_NAV_BASE..ID_NAV_BASE + 8).contains(&x) => {
                 end_capture("page change");
                 DASH_PAGE.store((x - ID_NAV_BASE) as u8, Ordering::SeqCst);
                 rebuild_dashboard(hwnd);
@@ -4864,8 +5229,8 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
                 });
                 rebuild_dashboard(hwnd);
             }
-            x if (ID_D_MODE_BASE..ID_D_MODE_BASE + 3).contains(&x) => {
-                let mode = ["raw", "clean", "meaning"][x - ID_D_MODE_BASE];
+            x if (ID_D_MODE_BASE..ID_D_MODE_BASE + 4).contains(&x) => {
+                let mode = ["raw", "clean", "meaning", "ai_meaning"][x - ID_D_MODE_BASE];
                 with_cfg(|cfg| cfg.cleanup_mode = mode.to_string());
                 rebuild_dashboard(hwnd);
             }
@@ -5136,6 +5501,156 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
                 });
                 rebuild_dashboard(hwnd);
                 dash_status(hwnd, "✓ Shortcuts reset: Ctrl+Win talk · Ctrl+Alt+H history · Ctrl+Alt+Z undo · Ctrl+Alt+P pause.");
+            }
+            // AI Polish page.
+            ID_D_AI_OPEN => {
+                DASH_PAGE.store(6, Ordering::SeqCst);
+                rebuild_dashboard(hwnd);
+            }
+            ID_D_AI_PROVIDER if notify == CBN_SELCHANGE as usize => {
+                let sel = combo_sel(hwnd, ID_D_AI_PROVIDER);
+                if let Some(p) = ai::PRESETS.get(sel.max(0) as usize) {
+                    set_edit_text(hwnd, ID_D_AI_BASE, p.base_url);
+                    set_edit_text(hwnd, ID_D_AI_MODEL, p.default_model);
+                    dash_status(hwnd, &format!(
+                        "{} — {} · {} · Click Save AI settings.",
+                        p.label,
+                        if p.local { "fully offline" } else { "cloud: text (not audio) is sent with your key" },
+                        p.key_hint
+                    ));
+                }
+            }
+            ID_D_AI_MODELS if notify == CBN_SELCHANGE as usize => {
+                let sel = combo_sel(hwnd, ID_D_AI_MODELS);
+                if sel >= 0 {
+                    if let Some(m) = AI_MODELS.lock().unwrap().get(sel as usize).cloned() {
+                        set_edit_text(hwnd, ID_D_AI_MODEL, &m);
+                        dash_status(hwnd, &format!("Model: {m} — click Save AI settings."));
+                    }
+                }
+            }
+            ID_D_AI_SAVE => match save_ai_from_page(hwnd) {
+                Ok(msg) => {
+                    *AI_LAST_STATUS.lock().unwrap() = msg.clone();
+                    rebuild_dashboard(hwnd);
+                    dash_status(hwnd, &msg);
+                }
+                Err(e) => dash_status(hwnd, &format!("⚠ Save failed: {e}")),
+            },
+            ID_D_AI_CLEAR_KEY => {
+                with_cfg(|cfg| cfg.ai_api_key_encrypted = String::new());
+                rebuild_dashboard(hwnd);
+                dash_status(hwnd, "API key cleared.");
+            }
+            ID_D_AI_FETCH => {
+                if let Err(e) = save_ai_from_page(hwnd) {
+                    dash_status(hwnd, &format!("⚠ Save failed: {e}"));
+                    return;
+                }
+                dash_status(hwnd, "Fetching models…");
+                let cfg = dash_cfg().unwrap_or_default();
+                ai_spawn(move || {
+                    let settings = ai_settings_from_cfg(&cfg);
+                    match ai::list_models(&settings, Duration::from_secs(10)) {
+                        Ok(models) => {
+                            let n = models.len();
+                            let first = models.first().cloned().unwrap_or_default();
+                            *AI_MODELS.lock().unwrap() = models;
+                            if n == 0 && settings.provider == "ollama" {
+                                ("Ollama is running but has no models — run: ollama pull qwen3:4b".into(), true)
+                            } else if n == 0 {
+                                ("Connected, but no models listed — load a model in the provider app.".into(), true)
+                            } else {
+                                (format!("✓ {n} model(s) found (first: {first}) — pick one above, then Save."), true)
+                            }
+                        }
+                        Err(e) => (format!("✗ Fetch models failed: {e}"), false),
+                    }
+                });
+            }
+            ID_D_AI_TEST => {
+                if let Err(e) = save_ai_from_page(hwnd) {
+                    dash_status(hwnd, &format!("⚠ Save failed: {e}"));
+                    return;
+                }
+                dash_status(hwnd, "Testing connection…");
+                let cfg = dash_cfg().unwrap_or_default();
+                ai_spawn(move || {
+                    let settings = ai_settings_from_cfg(&cfg);
+                    let label = settings.preset().label;
+                    match ai::list_models(&settings, Duration::from_secs(10)) {
+                        Ok(models) if models.is_empty() && settings.provider == "ollama" => (
+                            "✓ Ollama reachable, but no models installed — run: ollama pull qwen3:4b".into(), true),
+                        Ok(models) => (
+                            format!("✓ Connected to {label} — {} model(s) available.", models.len()), false),
+                        Err(e) => (format!("✗ {label} test failed: {e}"), false),
+                    }
+                });
+            }
+            ID_D_AI_DETECT => {
+                // Preserve typed fields across the rebuild after detect.
+                let _ = save_ai_from_page(hwnd);
+                dash_status(hwnd, "Detecting local providers (Ollama, LM Studio, llama.cpp, Jan, GPT4All, LocalAI, KoboldCpp)…");
+                ai_spawn(move || {
+                    let found = ai::detect_local();
+                    let summary = if found.is_empty() {
+                        "No local AI providers detected. Install Ollama (ollama.com) or start LM Studio / Jan / etc., then Detect again.".to_string()
+                    } else {
+                        format!(
+                            "✓ Detected: {} — pick one and click Use selected.",
+                            found.iter().map(|d| d.label.clone()).collect::<Vec<_>>().join(", ")
+                        )
+                    };
+                    *AI_DETECTED.lock().unwrap() = found;
+                    (summary, true)
+                });
+            }
+            ID_D_AI_USE_DETECTED => {
+                let sel = combo_sel(hwnd, ID_D_AI_DETECTED);
+                let chosen = if sel >= 0 {
+                    AI_DETECTED.lock().unwrap().get(sel as usize).cloned()
+                } else {
+                    None
+                };
+                match chosen {
+                    Some(d) => {
+                        let model = d.models.first().cloned()
+                            .unwrap_or_else(|| ai::preset(&d.provider_id).default_model.to_string());
+                        *AI_MODELS.lock().unwrap() = d.models.clone();
+                        with_cfg(|cfg| {
+                            cfg.ai_provider = d.provider_id.clone();
+                            cfg.ai_base_url = d.base_url.clone();
+                            cfg.ai_model = model.clone();
+                        });
+                        rebuild_dashboard(hwnd);
+                        dash_status(hwnd, &format!(
+                            "✓ Using {} (model: {}) — fully offline. Click Enable AI Meaning.",
+                            d.label, model
+                        ));
+                    }
+                    None => dash_status(hwnd, "⚠ Click Detect local providers first."),
+                }
+            }
+            ID_D_AI_ENABLE => {
+                if let Err(e) = save_ai_from_page(hwnd) {
+                    dash_status(hwnd, &format!("⚠ Save failed: {e}"));
+                    return;
+                }
+                with_cfg(|cfg| cfg.cleanup_mode = "ai_meaning".into());
+                rebuild_dashboard(hwnd);
+                let cfg = dash_cfg().unwrap_or_default();
+                let p = ai::preset(&cfg.ai_provider);
+                dash_status(hwnd, &format!(
+                    "✨ AI Meaning ON via {} ({}){}",
+                    p.label,
+                    cfg.ai_model,
+                    if p.local { " — fully offline." } else { " — dictated text (not audio) will be sent to this cloud provider." }
+                ));
+            }
+            ID_D_AI_DISABLE => {
+                with_cfg(|cfg| cfg.cleanup_mode = "meaning".into());
+                rebuild_dashboard(hwnd);
+                dash_status(hwnd, "Meaning mode — fully offline, no AI calls.");
             }
             // Settings page.
             x if (ID_D_CHK_BASE..ID_D_CHK_BASE + 9).contains(&x) => {

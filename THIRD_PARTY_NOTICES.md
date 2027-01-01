@@ -116,9 +116,28 @@ dependency tree, and even where present the MIT/Apache option can be
 chosen; it does not impose LGPL on TinyDictation. Re-run this audit
 whenever dependencies change, especially before Android/Mac builds.
 
+### Added in v0.5 (opt-in AI polish HTTP)
+
+| Crate | Version | Licence (SPDX, as declared) |
+|---|---|---|
+| ureq | 2.12.1 | MIT OR Apache-2.0 |
+| rustls | 0.23.49 | Apache-2.0 OR ISC OR MIT |
+| rustls-webpki / untrusted | 0.103.17 / 0.9.0 | ISC |
+| ring | 0.17.14 | Apache-2.0 AND ISC |
+| webpki-roots | 0.26.11, 1.0.12 | CDLA-Permissive-2.0 (Mozilla root list data) |
+| url / idna / form_urlencoded / percent-encoding | 2.5.9 / 1.1.0 / 1.2.3 / 2.3.2 | MIT OR Apache-2.0 |
+| idna_adapter / utf8_iter / utf_types | 1.2.2 / 1.1.0 / 1.0.0 | Apache-2.0 OR MIT |
+| icu_* / litemap / tinystr / writeable / yoke / zerovec / zerotrie / potential_utf | 2.4.0 etc. | Unicode-3.0 |
+| subtle | 2.6.1 | BSD-3-Clause |
+| base64 / log / once_cell / getrandom / smallvec / zeroize | — | MIT OR Apache-2.0 |
+
+All permissive; no GPL/LGPL/AGPL. No LLM model weights are bundled:
+local models are the user's own Ollama/LM Studio/etc. installs, and
+cloud models are accessed with the user's own API key.
+
 ## 5. What is NOT included
 No other third-party code, fonts, icons, or datasets are knowingly
-bundled in v0.3. If an icon/font/sound is added (v0.4 UI slice), its
+bundled. If an icon/font/sound is added (v0.4 UI slice), its
 licence must be added here before release.
 
 Installer built with Inno Setup (Jordan Russell / Martijn Laan); its licence permits use including commercial applications, with copyright notices retained in the installer.

@@ -5,7 +5,7 @@ keep the app small. Status counts are honest for the Windows v0.4.1 build (UX sm
 watchdog mid-hold fix, non-blocking insert, same-session double-tap lock,
 foreground-monitor pill, dashboard keyboard navigation — see CHANGELOG.md).
 
-**Summary: 34 done · 1 partial · 2 todo (37 total)**
+**Summary: 35 done · 1 partial · 2 todo (38 total)**
 
 ## Done
 1. **Hold-to-talk anywhere** — hold the shortcut, speak, release; text lands
@@ -102,6 +102,14 @@ foreground-monitor pill, dashboard keyboard navigation — see CHANGELOG.md).
    .ico/PNGs in `assets/`, embedded in the exe with version info, tray
    recording variant (red dot), desktop/Start shortcuts.
 
+35. **AI Meaning polish (v0.5, opt-in)** — Meaning rules + LLM pass.
+    Local: Ollama, LM Studio, llama.cpp, Jan, GPT4All, LocalAI,
+    KoboldCpp (Detect button, one-click select, fully offline).
+    Cloud BYOK: OpenAI, Gemini, Anthropic (native), Groq, OpenRouter,
+    DeepSeek, Mistral, Together, xAI, custom. DPAPI-encrypted keys,
+    guardrail fallback to Meaning, worker-thread polish. Off by
+    default; Meaning stays the offline default.
+
 ## Partial
 35. **Auto-update check** — start-on-login is done; signed auto-update needs a
     release/signing pipeline that doesn't exist yet, so no fake updater.
@@ -111,8 +119,7 @@ foreground-monitor pill, dashboard keyboard navigation — see CHANGELOG.md).
 37. **Mac menu-bar app** — after Android, per Thenura.
 
 ## Explicitly not doing (for now)
-- Cloud LLM cleanup (Wispr-style rewriting): breaks offline/privacy promise.
-- Local LLM rewrite: a useful model adds ~500 MB–2 GB and seconds of
-  latency; Meaning mode's rules cover the common mishearings at zero size.
-  Revisit as an optional download if users ask for true rewriting.
+- Bundling an LLM model in the installer: still no (hundreds of MB).
+  v0.5 AI Meaning instead connects to a provider the user already
+  runs (local) or their own API key (cloud), opt-in only.
 - Accounts, telemetry, storing audio by default.

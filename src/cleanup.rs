@@ -14,8 +14,10 @@ pub enum Profile {
 }
 
 /// How aggressively the magic layer recreates what you meant.
-/// This is rule-based (dictionary + patterns), NOT an LLM rewrite:
-/// a local LLM would add hundreds of MB and break the lightweight promise.
+/// Raw/Clean/Meaning are rule-based (dictionary + patterns).
+/// AiMeaning runs the Meaning rules first, then an opt-in LLM polish
+/// pass (src/ai.rs; local Ollama etc. or bring-your-own API key).
+/// Meaning stays the default: fully offline, no key, no download.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     /// Exactly what the recogniser heard (trim only).
@@ -25,6 +27,8 @@ pub enum Mode {
     /// Clean + mishearing phrases, repeated-word and self-correction
     /// removal, punctuation/paragraph polish.
     Meaning,
+    /// Meaning rules + LLM polish (opt-in; falls back to Meaning).
+    AiMeaning,
 }
 
 impl Mode {
@@ -32,6 +36,7 @@ impl Mode {
         match s {
             "raw" => Mode::Raw,
             "clean" => Mode::Clean,
+            "ai_meaning" => Mode::AiMeaning,
             _ => Mode::Meaning,
         }
     }
@@ -40,6 +45,7 @@ impl Mode {
             Mode::Raw => "raw",
             Mode::Clean => "clean",
             Mode::Meaning => "meaning",
+            Mode::AiMeaning => "ai_meaning",
         }
     }
     pub fn label(&self) -> &'static str {
@@ -47,6 +53,7 @@ impl Mode {
             Mode::Raw => "Raw",
             Mode::Clean => "Clean",
             Mode::Meaning => "Meaning ✦",
+            Mode::AiMeaning => "AI Meaning ✨",
         }
     }
 }
@@ -117,7 +124,7 @@ fn apply_inner(raw: &str, c: &Cleanup) -> String {
     if text.is_empty() || c.mode == Mode::Raw {
         return text;
     }
-    if c.mode == Mode::Meaning {
+    if matches!(c.mode, Mode::Meaning | Mode::AiMeaning) {
         text = apply_mishearing_phrases(&text);
         text = apply_self_corrections(&text);
     }
@@ -167,7 +174,7 @@ fn apply_inner(raw: &str, c: &Cleanup) -> String {
     // 5. Whitespace / punctuation tidy.
     text = tidy(&text);
 
-    if c.mode == Mode::Meaning {
+    if matches!(c.mode, Mode::Meaning | Mode::AiMeaning) {
         text = remove_repeated_words(&text);
         text = polish_paragraphs(&text);
         text = capitalize_sentences(&text);

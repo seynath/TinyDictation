@@ -1,6 +1,6 @@
 [package]
 name = "tinydictation"
-version = "0.4.3"
+version = "0.5.0"
 edition = "2021"
 description = "Lightweight fully-offline voice dictation for Windows (TinyASR). Hold Ctrl+Win, speak, text lands in the focused app."
 license = "Apache-2.0"
@@ -15,6 +15,8 @@ cpal = "0.15"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"
+# AI polish HTTP (opt-in feature; rustls TLS, no async runtime).
+ureq = { version = "2", features = ["json"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
@@ -42,3 +44,4 @@ opt-level = 3
 lto = "thin"
 codegen-units = 4
 panic = "unwind"
+strip = "symbols"

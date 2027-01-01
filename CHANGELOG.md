@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.5.0 — AI Meaning polish (opt-in)
+
+- New cleanup mode **AI Meaning ✨** (Home selector + tray): rule-based
+  Meaning first, then an LLM polish pass that fixes mishearings in the
+  same language/script. Meaning remains the default; AI is off until
+  you configure a provider and enable it.
+- **Local providers (fully offline)**: Ollama (native API, model list
+  from `/api/tags`), LM Studio, llama.cpp server, Jan, GPT4All,
+  LocalAI, KoboldCpp. **Detect local providers** probes known
+  localhost ports only when you click it (no background scanning) and
+  offers one-click select. Recommended Ollama model: `qwen3:4b`.
+- **Cloud BYOK**: OpenAI, Google Gemini (OpenAI-compatible endpoint),
+  Anthropic Claude (native Messages API), Groq, OpenRouter,
+  DeepSeek, Mistral, Together, xAI, custom OpenAI-compatible URL.
+  API keys are DPAPI-encrypted per Windows user, password-masked in
+  the UI, never in plaintext config, never logged.
+- Guardrails: empty / >2.5x / <0.3x output, errors and timeouts
+  (20 s local / 8 s cloud default) fall back to the Meaning result
+  with a pill note. Polish runs on a worker thread (UI/hook never
+  block); pill shows "✨ Polishing…". History records mode, whether
+  AI applied, and the provider.
+- Privacy UX: cloud providers warn inline that dictated text (not
+  audio) is sent to them; local providers are marked fully offline.
+- `tinydictation ai-status` / `ai-polish <text>` terminal checks.
+
 ## 0.4.3 — duplicate-insert hotfix
 
 - **Critical fix:** long dictations could insert the same paragraph

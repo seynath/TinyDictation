@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 fn default_language() -> String { "si".to_string() }
 fn default_output_mode() -> String { "native".to_string() }
 fn default_cleanup_mode() -> String { "meaning".to_string() }
+fn default_ai_provider() -> String { "ollama".to_string() }
+fn default_ai_base_url() -> String { "http://127.0.0.1:11434".to_string() }
+fn default_ai_model() -> String { "qwen3:4b".to_string() }
 fn default_preload() -> String { "si".to_string() }
 fn default_beam() -> usize { 2 }
 fn default_true() -> bool { true }
@@ -105,7 +108,9 @@ pub struct Config {
     /// Output mode: "native" (Sinhala script) | "singlish" (partial, see MAGIC.md).
     #[serde(default = "default_output_mode")]
     pub output_mode: String,
-    /// Cleanup mode: "raw" | "clean" | "meaning" (tray menu switches it).
+    /// Cleanup mode: "raw" | "clean" | "meaning" | "ai_meaning".
+    /// Default "meaning" (fully offline). "ai_meaning" is opt-in LLM
+    /// polish (see ai_* fields); it falls back to Meaning on any error.
     #[serde(default = "default_cleanup_mode")]
     pub cleanup_mode: String,
     /// Keep model(s) resident from startup: "si" | "en" | "both" | "none".
@@ -200,6 +205,22 @@ pub struct Config {
     pub undo_shortcut_vks: Vec<u32>,
     #[serde(default = "default_pause_shortcut")]
     pub pause_shortcut_vks: Vec<u32>,
+    /// AI polish provider id (see ai::PRESETS): ollama/lmstudio/.../
+    /// openai/gemini/anthropic/groq/openrouter/deepseek/mistral/
+    /// together/xai/custom. Only used in ai_meaning mode.
+    #[serde(default = "default_ai_provider")]
+    pub ai_provider: String,
+    #[serde(default = "default_ai_base_url")]
+    pub ai_base_url: String,
+    #[serde(default = "default_ai_model")]
+    pub ai_model: String,
+    /// API key, DPAPI-encrypted (hex) for this Windows user.
+    /// NEVER plaintext. Empty = no key saved.
+    #[serde(default)]
+    pub ai_api_key_encrypted: String,
+    /// AI polish timeout seconds; 0 = auto (20 local / 8 cloud).
+    #[serde(default)]
+    pub ai_timeout_secs: u64,
 }
 
 impl Default for Config {
@@ -256,6 +277,11 @@ impl Default for Config {
             history_shortcut_vks: default_history_shortcut(),
             undo_shortcut_vks: default_undo_shortcut(),
             pause_shortcut_vks: default_pause_shortcut(),
+            ai_provider: default_ai_provider(),
+            ai_base_url: default_ai_base_url(),
+            ai_model: default_ai_model(),
+            ai_api_key_encrypted: String::new(),
+            ai_timeout_secs: 0,
         }
     }
 }
@@ -382,6 +408,12 @@ pub struct HistoryEntry {
     /// Word count of `text`; computed on push when left 0.
     #[serde(default)]
     pub words: usize,
+    /// True when AI polish actually rewrote this entry (ai_meaning).
+    #[serde(default)]
+    pub ai_applied: bool,
+    /// AI provider id used (or attempted) for this entry; "" if none.
+    #[serde(default)]
+    pub ai_provider: String,
 }
 
 pub const HISTORY_CAP: usize = 500;
@@ -661,6 +693,52 @@ fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+// ---- AI API key (DPAPI) -------------------------------------------------
+// The key is stored only as DPAPI ciphertext (hex) in config.json.
+// It is never written in plaintext, never logged. On non-Windows
+// there is no DPAPI, so storing a key is refused rather than
+// falling back to plaintext.
+
+/// Encrypt and store `key` into cfg (caller saves cfg). Empty clears.
+pub fn set_ai_api_key(cfg: &mut Config, key: &str) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() {
+        cfg.ai_api_key_encrypted = String::new();
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        let sealed = dpapi_protect(key.as_bytes())?;
+        cfg.ai_api_key_encrypted = hex_encode(&sealed);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("API key storage needs Windows DPAPI".into())
+    }
+}
+
+/// Decrypted key for in-memory use only. None if unset/undecryptable.
+pub fn ai_api_key(cfg: &Config) -> Option<String> {
+    if cfg.ai_api_key_encrypted.trim().is_empty() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        let bytes = hex_decode(cfg.ai_api_key_encrypted.trim())?;
+        let plain = dpapi_unprotect(&bytes).ok()?;
+        String::from_utf8(plain).ok()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+pub fn has_ai_api_key(cfg: &Config) -> bool {
+    !cfg.ai_api_key_encrypted.trim().is_empty()
+}
+
 // ---- settings backup / restore -----------------------------------------
 
 pub fn backups_dir() -> PathBuf {
@@ -833,6 +911,8 @@ mod tests {
             mode: "meaning".into(),
             recovered: true,
             words: 3,
+            ai_applied: true,
+            ai_provider: "ollama".into(),
         };
         let json = serde_json::to_string(&vec![entry]).unwrap();
         let back: Vec<HistoryEntry> = serde_json::from_str(&json).unwrap();
@@ -879,6 +959,34 @@ mod tests {
         assert_eq!(back.snippets["ස්තූතියි"], "බොහොම ස්තූතියි!");
         assert!(back.fillers.iter().any(|f| f == "ඒ කියන්නේ"));
         assert!(!written.contains('\u{fffd}'));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ai_key_dpapi_roundtrip_and_never_plaintext() {
+        let mut cfg = Config::default();
+        assert!(!has_ai_api_key(&cfg));
+        set_ai_api_key(&mut cfg, "sk-test-SECRET-value-12345").unwrap();
+        assert!(has_ai_api_key(&cfg));
+        assert_eq!(ai_api_key(&cfg).unwrap(), "sk-test-SECRET-value-12345");
+        // Serialised config must not contain the plaintext key.
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert!(!json.contains("sk-test-SECRET-value-12345"), "key leaked into config JSON");
+        assert!(json.contains("ai_api_key_encrypted"));
+        // Clearing works.
+        set_ai_api_key(&mut cfg, "").unwrap();
+        assert!(!has_ai_api_key(&cfg));
+        assert!(ai_api_key(&cfg).is_none());
+    }
+
+    #[test]
+    fn ai_defaults_are_offline_and_opt_in() {
+        let cfg: Config = serde_json::from_str(r#"{"language":"si"}"#).unwrap();
+        assert_eq!(cfg.cleanup_mode, "meaning", "AI must not be default");
+        assert_eq!(cfg.ai_provider, "ollama");
+        assert_eq!(cfg.ai_base_url, "http://127.0.0.1:11434");
+        assert_eq!(cfg.ai_timeout_secs, 0);
+        assert!(cfg.ai_api_key_encrypted.is_empty());
     }
 
     #[test]

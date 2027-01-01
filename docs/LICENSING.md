@@ -49,7 +49,12 @@ Full table: `THIRD_PARTY_NOTICES.md`. Summary:
   We don't redistribute the dataset, only models trained on it.
 - **Silero VAD (`silero_vad.onnx`): MIT**, © 2020-present Silero Team.
 - **Rust crates in the Windows binary: all permissive**
-  (MIT / Apache-2.0 / Unlicense / 0BSD / Zlib choices).
+  (MIT / Apache-2.0 / Unlicense / 0BSD / Zlib choices). v0.5 adds
+  `ureq` + `rustls`/`ring`/`webpki-roots` for opt-in AI polish HTTP:
+  MIT/Apache-2.0/ISC/BSD-3-Clause/Unicode-3.0/CDLA-Permissive-2.0
+  (root-certificate data) — still no copyleft. AI providers/models
+  themselves are the user's own installs/accounts; no model weights
+  are bundled.
   **No GPL/LGPL/AGPL copyleft in the shipped binary.**
   `r-efi` (MIT OR Apache OR LGPL) appears in `Cargo.lock` for other
   platforms only, is not in the Windows tree, and the MIT/Apache
@@ -78,7 +83,7 @@ Telegram/Wispr-affiliated; "powered by TinyASR" factual credit is fine.
   Apache-2.0 as its licence page.
 - **Privacy policy**: even though recognition is on-device and no
   telemetry exists, publish a short privacy policy (what is stored
-  locally: history text, config; microphone use; no network calls)
+  locally: history text, config; microphone use; no network calls by default, opt-in AI polish sends text to the user's chosen provider)
   before store/paid distribution — stores require one.
 - **Code signing**: unsigned builds trigger Windows SmartScreen
   warnings; see `docs/RELEASING.md` for options/costs.
