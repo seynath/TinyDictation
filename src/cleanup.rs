@@ -13,11 +13,50 @@ pub enum Profile {
     Exact,
 }
 
+/// How aggressively the magic layer recreates what you meant.
+/// This is rule-based (dictionary + patterns), NOT an LLM rewrite:
+/// a local LLM would add hundreds of MB and break the lightweight promise.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// Exactly what the recogniser heard (trim only).
+    Raw,
+    /// Dictionary, commands, snippets, fillers, tidy (v0.1 behaviour).
+    Clean,
+    /// Clean + mishearing phrases, repeated-word and self-correction
+    /// removal, punctuation/paragraph polish.
+    Meaning,
+}
+
+impl Mode {
+    pub fn from_str(s: &str) -> Mode {
+        match s {
+            "raw" => Mode::Raw,
+            "clean" => Mode::Clean,
+            _ => Mode::Meaning,
+        }
+    }
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Mode::Raw => "raw",
+            Mode::Clean => "clean",
+            Mode::Meaning => "meaning",
+        }
+    }
+    pub fn label(&self) -> &'static str {
+        match self {
+            Mode::Raw => "Raw",
+            Mode::Clean => "Clean",
+            Mode::Meaning => "Meaning ✦",
+        }
+    }
+}
+
 pub struct Cleanup<'a> {
     pub dictionary: &'a BTreeMap<String, String>,
     pub snippets: &'a BTreeMap<String, String>,
     pub fillers: &'a [String],
     pub profile: Profile,
+    pub mode: Mode,
 }
 
 /// Voice commands recognised at the end of (or inside) a dictation.
@@ -26,8 +65,12 @@ pub struct Cleanup<'a> {
 /// risky, so "delete that" only removes it from this dictation buffer).
 pub fn apply(raw: &str, c: &Cleanup) -> String {
     let mut text = raw.trim().to_string();
-    if text.is_empty() {
+    if text.is_empty() || c.mode == Mode::Raw {
         return text;
+    }
+    if c.mode == Mode::Meaning {
+        text = apply_mishearing_phrases(&text);
+        text = apply_self_corrections(&text);
     }
 
     // 1. Snippets: whole-dictation trigger phrase -> expansion.
@@ -67,6 +110,12 @@ pub fn apply(raw: &str, c: &Cleanup) -> String {
 
     // 5. Whitespace / punctuation tidy.
     text = tidy(&text);
+
+    if c.mode == Mode::Meaning {
+        text = remove_repeated_words(&text);
+        text = polish_paragraphs(&text);
+        text = capitalize_sentences(&text);
+    }
 
     // 6. Casual profile: drop a single trailing period (chat style).
     if c.profile == Profile::Casual {
@@ -195,6 +244,157 @@ fn tidy(text: &str) -> String {
     out.trim().to_string()
 }
 
+
+/// Multi-word mishearings a single-word dictionary can't express.
+/// Conservative: only phrases that are almost never meant literally.
+fn apply_mishearing_phrases(text: &str) -> String {
+    let mut out = text.to_string();
+    for (heard, meant) in [
+        ("ටයිනීස් සාර්", "TinyASR"),
+        ("ටයිනි සාර්", "TinyASR"),
+        ("විස්පර් ෆ්ලෝ", "Wispr Flow"),
+        ("විස්පර් flow", "Wispr Flow"),
+        ("motor එක", "model එක"),
+        ("motor එකක්", "model එකක්"),
+        ("inbeat serves", "inbuilt service"),
+        ("inbeat service", "inbuilt service"),
+        ("user penly", "user friendly"),
+        ("light wait", "lightweight"),
+        ("light weight", "lightweight"),
+        ("distop version", "desktop version"),
+        ("androi phone", "Android phone"),
+        ("android ෆෝන්", "Android phone"),
+    ] {
+        out = replace_phrase_ci(&out, heard, meant);
+    }
+    out
+}
+
+/// Case-insensitive phrase replacement that preserves surrounding spaces
+/// (unlike replace_ci, which eats them for voice commands).
+fn replace_phrase_ci(text: &str, needle: &str, repl: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        match find_ci(rest, needle) {
+            Some(idx) => {
+                out.push_str(&rest[..idx]);
+                out.push_str(repl);
+                rest = &rest[idx + needle.len()..];
+            }
+            None => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// "meet Tuesday, wait no, Friday" -> "meet Friday";
+/// "හෙට නෑ නෑ අනිද්දා" style restarts keep the corrected tail.
+/// Only explicit correction markers trigger this — a plain "නෑ" (no/not)
+/// in normal Sinhala sentences is never touched.
+fn apply_self_corrections(text: &str) -> String {
+    let mut out = text.to_string();
+    for marker in ["wait, no,", "wait no", "no wait,", "නෑ නෑ", "ඒක නෙමෙයි", "sorry, I mean", "I mean,"] {
+        loop {
+            let Some(idx) = find_ci(&out, marker) else { break };
+            let before = out[..idx].trim_end_matches([' ', ',']);
+            // The corrected fragment is the word/phrase right before the
+            // marker ("meet Tuesday, wait no, Friday" -> drop "Tuesday").
+            // Never cross a sentence boundary.
+            let sentence_start = before
+                .rfind(['.', '!', '?', '\n'])
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let fragment = &before[sentence_start..];
+            let cut = fragment
+                .trim_end()
+                .rfind(' ')
+                .map(|i| sentence_start + i)
+                .unwrap_or(sentence_start);
+            let head = before[..cut].trim_end_matches([' ', ',']);
+            let tail = out[idx + marker.len()..].trim_start_matches([' ', ',']);
+            out = if head.is_empty() {
+                tail.to_string()
+            } else if head.ends_with(['.', '!', '?']) {
+                format!("{head} {tail}")
+            } else {
+                format!("{head} {tail}")
+            };
+        }
+    }
+    out
+}
+
+/// "the the report" -> "the report" (stutter/repeat from streaming merges).
+/// Sinhala reduplication is meaningful, so only Latin words are deduped.
+fn remove_repeated_words(text: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for word in text.split(' ') {
+        let bare = word.trim_matches(|c: char| !c.is_alphanumeric());
+        if let Some(prev) = out.last() {
+            let prev_bare = prev.trim_matches(|c: char| !c.is_alphanumeric());
+            if !bare.is_empty()
+                && bare.eq_ignore_ascii_case(prev_bare)
+                && bare.chars().all(|c| c.is_ascii_alphabetic())
+            {
+                continue;
+            }
+        }
+        out.push(word);
+    }
+    out.join(" ")
+}
+
+/// Long walls of text get paragraph breaks at sentence boundaries so a
+/// 2-minute dictation reads like writing, not a transcript dump.
+fn polish_paragraphs(text: &str) -> String {
+    if text.chars().count() < 420 || text.contains("\n\n") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut since_break = 0usize;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        out.push(ch);
+        since_break += 1;
+        if matches!(ch, '.' | '!' | '?') && since_break > 320 {
+            // Break after this sentence if more text follows.
+            let rest: String = chars.clone().take(4).collect();
+            if rest.trim_start().chars().next().is_some() {
+                while chars.peek() == Some(&' ') {
+                    chars.next();
+                }
+                out.push_str("\n\n");
+                since_break = 0;
+            }
+        }
+    }
+    out
+}
+
+/// Capitalise Latin sentence starts the recogniser left lowercase.
+fn capitalize_sentences(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut cap_next = true;
+    for ch in text.chars() {
+        if cap_next && ch.is_ascii_lowercase() {
+            out.extend(ch.to_uppercase());
+            cap_next = false;
+        } else {
+            out.push(ch);
+            if matches!(ch, '.' | '!' | '?' | '\n') {
+                cap_next = true;
+            } else if !ch.is_whitespace() {
+                cap_next = false;
+            }
+        }
+    }
+    out
+}
+
 /// Singlish output mode (backlog, partial): transliterate Sinhala script to
 /// Latin. A small built-in table covers common letters; full accuracy needs a
 /// proper scheme, so this is behind a config flag and marked partial.
@@ -229,7 +429,7 @@ mod tests {
         f: &'a [String],
         p: Profile,
     ) -> Cleanup<'a> {
-        Cleanup { dictionary: d, snippets: s, fillers: f, profile: p }
+        Cleanup { dictionary: d, snippets: s, fillers: f, profile: p, mode: Mode::Clean }
     }
 
     #[test]
@@ -274,6 +474,71 @@ mod tests {
             apply("My email.", &ctx(&d, &s, &f, Profile::Normal)),
             "hello@example.com"
         );
+    }
+
+    fn ctx_mode<'a>(
+        d: &'a BTreeMap<String, String>,
+        s: &'a BTreeMap<String, String>,
+        f: &'a [String],
+        m: Mode,
+    ) -> Cleanup<'a> {
+        Cleanup { dictionary: d, snippets: s, fillers: f, profile: Profile::Normal, mode: m }
+    }
+
+    #[test]
+    fn meaning_mode_recreates_intent() {
+        let d = BTreeMap::new();
+        let s = BTreeMap::new();
+        let f = vec![];
+        let m = ctx_mode(&d, &s, &f, Mode::Meaning);
+        // Mishearing phrases from Thenura's real dictation.
+        assert_eq!(
+            apply("මේක ටයිනීස් සාර් කියලා motor එකක්.", &m),
+            "මේක TinyASR කියලා model එකක්."
+        );
+        assert_eq!(
+            apply("මේක හෙනම light weight එකක්.", &m),
+            "මේක හෙනම lightweight එකක්."
+        );
+        // Self-correction keeps the corrected tail.
+        assert_eq!(
+            apply("Let's meet Tuesday, wait no, Friday.", &m),
+            "Let's meet Friday."
+        );
+        // Repeated Latin word deduped, sentence capitalised.
+        assert_eq!(apply("the the report is ready.", &m), "The report is ready.");
+        // Plain Sinhala negation is NOT a correction marker.
+        assert_eq!(
+            apply("මම හෙට එන්නේ නෑ.", &m),
+            "මම හෙට එන්නේ නෑ."
+        );
+    }
+
+    #[test]
+    fn raw_mode_is_verbatim() {
+        let mut d = BTreeMap::new();
+        d.insert("distop".into(), "desktop".into());
+        let s = BTreeMap::new();
+        let f = vec!["um".to_string()];
+        assert_eq!(
+            apply("um distop new line", &ctx_mode(&d, &s, &f, Mode::Raw)),
+            "um distop new line"
+        );
+    }
+
+    #[test]
+    fn meaning_long_text_gets_paragraphs() {
+        let d = BTreeMap::new();
+        let s = BTreeMap::new();
+        let f = vec![];
+        let sentence = "මේක දිග වාක්‍යයක් වෙනවා කියලා හිතන්න පුළුවන් තරමට වචන ගොඩක් තියෙනවා. ";
+        let long = sentence.repeat(12);
+        let out = apply(&long, &ctx_mode(&d, &s, &f, Mode::Meaning));
+        assert!(out.contains("
+
+"), "expected paragraph break in: {out}");
+        // No words lost by polish.
+        assert_eq!(out.split_whitespace().count(), long.split_whitespace().count());
     }
 
     #[test]

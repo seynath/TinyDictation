@@ -199,6 +199,20 @@ mod win {
     }
 }
 
+/// Put text on the clipboard (fallback offer when insert fails, so the
+/// dictation is one Ctrl+V away instead of gone).
+pub fn copy_to_clipboard(text: &str) -> bool {
+    #[cfg(windows)]
+    {
+        win::set_clipboard_text(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
+    }
+}
+
 /// Insert `text` into the focused control. Returns how it was inserted.
 pub fn insert_text(text: &str, method: &str) -> Result<&'static str, String> {
     if text.is_empty() {
@@ -213,7 +227,11 @@ pub fn insert_text(text: &str, method: &str) -> Result<&'static str, String> {
             let saved = win::get_clipboard_text();
             if win::set_clipboard_text(text) {
                 win::send_ctrl_v();
-                std::thread::sleep(std::time::Duration::from_millis(180));
+                // Slow apps (Electron, browsers) may read the clipboard
+                // late; restoring too early pastes the OLD clipboard and
+                // the dictation looks lost. Scale the wait with length.
+                let wait_ms = 350 + (text.chars().count() as u64 / 4).min(1200);
+                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
                 // Restore previous clipboard text (non-text formats are not
                 // preserved in v0.1; documented in README).
                 if let Some(prev) = saved {

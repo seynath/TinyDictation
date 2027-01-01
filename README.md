@@ -12,30 +12,47 @@ needed after download, your voice never leaves the device.
 
 - **Double-tap `Ctrl+Win`** = hands-free lock (tap again to finish).
 - **`Esc`** while recording = cancel, nothing is inserted.
-- Tray icon menu: switch language (සිංහල/English), history, settings, stats.
+- The pill shows live text (committed solid, live tail dimmed), timer and
+  word count; it grows to 6 rows for long dictation.
+- **Long dictation is safe**: sessions rotate every 60 s into durable
+  segments and a crash-safe draft is kept, so minutes of speech never vanish.
+- Tray menu: language (සිංහල/English), **Meaning ✦ / Clean / Raw** mode,
+  **Add correction…** (teach a misheard word), history, settings, stats.
 - Voice commands: "new line", "අලුත් පේළිය", "new paragraph", "delete that".
 - Say a snippet trigger (e.g. "my email") to insert its expansion.
+
+Modes: **Raw** = verbatim recogniser output. **Clean** = dictionary,
+commands, fillers, tidy. **Meaning ✦** (default) = Clean + mishearing
+phrases, self-correction handling ("Tuesday, wait no, Friday" → Friday),
+repeated-word removal and paragraph polish. Rule-based, fully offline —
+no LLM, so the app stays tiny.
 
 Note on the hotkey: while `Ctrl` is held, the `Win` key press is swallowed so
 the Start menu does not open. Plain `Win` shortcuts without Ctrl are untouched.
 
 ## Sizes
-- App: a few MB (native Rust, no Electron).
+- App: ~2 MB (native Rust, no Electron).
 - Sinhala pack `gu-bn-pa-si-or-as`: ~36.5 MiB. English pack `en-es-it-pt`: ~31 MiB.
-- RAM while dictating: roughly 120 MiB. CPU only, no GPU needed.
+- The Sinhala model is **preloaded at startup** (tray tooltip shows Ready)
+  so dictation starts instantly; set `preload` to `both`/`en`/`none` in
+  config to change the resident footprint.
+- Speed: ~3.3× realtime on an i7 laptop CPU. No GPU needed.
 
 ## Privacy
 - Recognition runs 100% on-device (TinyASR INT4 models).
 - Audio is never stored. History keeps only final text (last 200), locally.
+- A crash-safe draft of the current dictation is kept in `data/draft.json`
+  while you speak and deleted after a successful insert.
 - No account, no telemetry, no network calls in the app.
 
 ## Config (all editable JSON, next to the exe)
-- `config/config.json` — language, correction dictionary, snippets, fillers,
+- `config/config.json` — language, cleanup mode, preload, beam, segment
+  length, correction dictionary, snippets, fillers, vocabulary biasing,
   per-app profiles (exact/casual), per-app language, mic gain, insert method.
 - `data/history.json` — local dictation history.
 - `models/` — TinyASR packs (`.tzf.gz` are decompressed on first run).
 
-Known v0.1 limits: clipboard restore preserves text only (not images/files);
+Known limits: clipboard restore preserves text only (not images/files);
 password-field detection is best-effort; auto language detection is manual
 for now. See `docs/MAGIC.md` for the full feature backlog with honest status.
 

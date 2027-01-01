@@ -1,6 +1,7 @@
 //! TinyASR engine wrapper: model-pack management + streaming session.
 //! Audio contract: mono f32 @ 16 kHz in [-1, 1]. One language per session;
-//! Sinhala and English live in different packs, so switching reloads (~1 s).
+//! Sinhala and English live in different packs, so switching reloads (~1 s)
+//! unless both are preloaded (see config `preload`).
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -51,6 +52,18 @@ fn ensure_uncompressed(name: &str) -> Result<PathBuf, String> {
     ))
 }
 
+#[derive(Clone, Copy)]
+pub struct SessionOpts {
+    pub beam: usize,
+    pub low_cpu: bool,
+}
+
+impl Default for SessionOpts {
+    fn default() -> Self {
+        SessionOpts { beam: 2, low_cpu: true }
+    }
+}
+
 pub struct Engine {
     models: tinyasr::Models,
     pub lang: String,
@@ -76,27 +89,147 @@ impl Engine {
         Ok(Engine { models, lang: lang.to_string() })
     }
 
-    pub fn session(&self) -> Result<Session<'_>, String> {
-        Ok(Session {
-            inner: tinyasr::Session::new(&self.models, &self.lang, Default::default())?,
-            committed: String::new(),
-            partial: String::new(),
-        })
+    /// New streaming session. `vocabulary` phrases bias the recogniser
+    /// itself toward names/jargon (TinyASR context biasing), so "TinyASR"
+    /// is heard correctly instead of only fixed afterwards.
+    pub fn session(&self, opts: SessionOpts, vocabulary: &[String]) -> Result<Session<'_>, String> {
+        let options = tinyasr::Options {
+            beam: opts.beam.max(1),
+            low_cpu: opts.low_cpu,
+            ..Default::default()
+        };
+        let mut inner = tinyasr::Session::new(&self.models, &self.lang, options)?;
+        if !vocabulary.is_empty() {
+            let phrases: Vec<&str> = vocabulary.iter().map(|s| s.as_str()).collect();
+            inner.set_context_phrases(&phrases, 0.0);
+        }
+        Ok(Session { inner, committed: String::new(), partial: String::new() })
     }
 
-    /// Whole-file transcription via the streaming session (second pass runs
-    /// inside TinyASR at pauses/finish). Returns (text, realtime factor).
-    pub fn transcribe(&self, samples: &[f32]) -> (String, f64) {
+    /// Whole-file transcription, segmented: a fresh session every
+    /// `segment_seconds` so arbitrarily long audio never depends on one
+    /// session's context. Returns (text, realtime factor, segment count).
+    pub fn transcribe(
+        &self,
+        samples: &[f32],
+        opts: SessionOpts,
+        vocabulary: &[String],
+        segment_seconds: u64,
+    ) -> (String, f64, usize) {
         let started = std::time::Instant::now();
-        let mut session = self.session().expect("session");
-        for chunk in samples.chunks(8_000) {
-            session.push(chunk);
+        let seg_len = if segment_seconds == 0 {
+            samples.len().max(1)
+        } else {
+            (segment_seconds as usize * 16_000).max(16_000)
+        };
+        let mut acc = TextAccumulator::new();
+        let mut segments = 0usize;
+        for seg in samples.chunks(seg_len) {
+            segments += 1;
+            let mut session = self.session(opts, vocabulary).expect("session");
+            for chunk in seg.chunks(5_120) {
+                session.push(chunk);
+            }
+            acc.rotate(session.finish());
         }
-        let text = session.finish();
         let audio_s = samples.len() as f64 / 16_000.0;
         let elapsed = started.elapsed().as_secs_f64();
-        (text, if elapsed > 0.0 { audio_s / elapsed } else { 0.0 })
+        (
+            acc.finish(""),
+            if elapsed > 0.0 { audio_s / elapsed } else { 0.0 },
+            segments,
+        )
     }
+}
+
+/// Durable accumulation across session rotations. Finished segments are
+/// never rewritten; the live session only owns its own committed+partial.
+/// This is the guarantee behind "long dictation never loses text".
+#[derive(Default)]
+pub struct TextAccumulator {
+    segments: Vec<String>,
+    committed: String,
+    partial: String,
+}
+
+impl TextAccumulator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_live(&mut self, committed: &str, partial: &str) {
+        self.committed = committed.to_string();
+        self.partial = partial.to_string();
+    }
+
+    /// Freeze the current session's final text as a finished segment.
+    /// If the live committed text is not contained in the final text
+    /// (defensive: it always should be), keep it as its own segment —
+    /// accumulation must never drop words.
+    pub fn rotate(&mut self, final_text: String) {
+        let t = final_text.trim().to_string();
+        let committed = self.committed.trim().to_string();
+        if !committed.is_empty() && !t.contains(&committed) {
+            self.segments.push(committed);
+        }
+        if !t.is_empty() {
+            self.segments.push(t);
+        }
+        self.committed.clear();
+        self.partial.clear();
+    }
+
+    /// (solid text, dimmed live tail) for stable-prefix pill rendering.
+    pub fn parts(&self) -> (String, String) {
+        let mut solid = join_segments(&self.segments);
+        if !self.committed.trim().is_empty() {
+            if !solid.is_empty() {
+                solid.push_str("\n\n");
+            }
+            solid.push_str(self.committed.trim());
+        }
+        (solid, self.partial.trim().to_string())
+    }
+
+    pub fn display(&self) -> String {
+        let (solid, tail) = self.parts();
+        if tail.is_empty() {
+            solid
+        } else if solid.is_empty() {
+            tail
+        } else {
+            format!("{solid} {tail}")
+        }
+    }
+
+    pub fn word_count(&self) -> usize {
+        self.display().split_whitespace().count()
+    }
+
+    pub fn finish(mut self, final_text: &str) -> String {
+        self.rotate(final_text.to_string());
+        join_segments(&self.segments)
+    }
+}
+
+pub fn join_segments(segments: &[String]) -> String {
+    segments
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Rotate when the session is old enough AND we are at a sentence
+/// boundary (partial empty), or unconditionally at 1.5x the limit so a
+/// non-stop talker still gets bounded sessions.
+pub fn should_rotate(session_audio_s: f64, partial_empty: bool, limit_s: u64) -> bool {
+    if limit_s == 0 {
+        return false;
+    }
+    let limit = limit_s as f64;
+    (session_audio_s >= limit && partial_empty) || session_audio_s >= limit * 1.5
 }
 
 pub struct Session<'a> {
@@ -114,6 +247,21 @@ fn words_to_text(words: &[tinyasr::Word], into: &mut String) {
     }
 }
 
+fn words_to_string(words: &[tinyasr::Word]) -> String {
+    let mut s = String::new();
+    words_to_text(words, &mut s);
+    s
+}
+
+/// TinyASR emits `Replace` at finish (tinypar paragraph formatting of all
+/// committed words). Accept it only if it plausibly contains the same
+/// text — a formatting pass must never delete a long dictation.
+pub fn replace_is_safe(committed: &str, replacement: &str) -> bool {
+    let old = committed.trim().chars().count();
+    let new = replacement.trim().chars().count();
+    old < 100 || new * 2 >= old
+}
+
 impl Session<'_> {
     fn handle(&mut self, events: Vec<tinyasr::Event>) {
         for event in events {
@@ -123,8 +271,10 @@ impl Session<'_> {
                     self.partial.clear();
                 }
                 tinyasr::Event::Replace(words) => {
-                    self.committed.clear();
-                    words_to_text(&words, &mut self.committed);
+                    let replacement = words_to_string(&words);
+                    if replace_is_safe(&self.committed, &replacement) {
+                        self.committed = replacement;
+                    }
                     self.partial.clear();
                 }
                 tinyasr::Event::Partial { open, tail } => {
@@ -137,27 +287,78 @@ impl Session<'_> {
         }
     }
 
-    /// Feed audio; returns current display text (committed + partial).
-    pub fn push(&mut self, samples: &[f32]) -> String {
+    /// Feed audio; returns (committed, partial) for stable rendering.
+    pub fn push(&mut self, samples: &[f32]) -> (&str, &str) {
         let events = self.inner.push(samples);
         self.handle(events);
-        self.display()
+        (&self.committed, &self.partial)
     }
 
-    pub fn display(&self) -> String {
-        let mut out = self.committed.clone();
-        if !self.partial.is_empty() {
-            if !out.is_empty() && !out.ends_with([' ', '\n']) {
-                out.push(' ');
-            }
-            out.push_str(&self.partial);
-        }
-        out
+    pub fn parts(&self) -> (&str, &str) {
+        (&self.committed, &self.partial)
     }
 
     pub fn finish(mut self) -> String {
         let events = self.inner.finish();
         self.handle(events);
-        self.display().trim().to_string()
+        let mut out = self.committed.trim().to_string();
+        let tail = self.partial.trim();
+        if !tail.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(tail);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accumulator_never_loses_segments() {
+        let mut acc = TextAccumulator::new();
+        acc.set_live("First segment sentence.", "partial words");
+        assert_eq!(acc.display(), "First segment sentence. partial words");
+        acc.rotate("First segment sentence.".into());
+        acc.set_live("Second segment.", "");
+        let (solid, tail) = acc.parts();
+        assert_eq!(solid, "First segment sentence.\n\nSecond segment.");
+        assert_eq!(tail, "");
+        assert_eq!(
+            acc.finish("Third and final."),
+            "First segment sentence.\n\nSecond segment.\n\nThird and final."
+        );
+    }
+
+    #[test]
+    fn accumulator_long_dictation_word_count() {
+        // Simulate 10 rotated segments of 100 words: nothing dropped.
+        let mut acc = TextAccumulator::new();
+        for i in 0..10 {
+            let seg = vec![format!("word{i}"); 100].join(" ");
+            acc.rotate(seg);
+        }
+        assert_eq!(acc.word_count(), 1000);
+        assert_eq!(acc.finish("").split_whitespace().count(), 1000);
+    }
+
+    #[test]
+    fn replace_guard_protects_long_text() {
+        let long = "word ".repeat(100);
+        assert!(!replace_is_safe(&long, "tiny"));
+        assert!(replace_is_safe(&long, &long));
+        assert!(replace_is_safe("short.", "Short!"));
+    }
+
+    #[test]
+    fn rotation_policy() {
+        assert!(!should_rotate(59.0, true, 60));
+        assert!(should_rotate(60.0, true, 60));
+        assert!(!should_rotate(60.0, false, 60));
+        assert!(should_rotate(90.0, false, 60));
+        assert!(!should_rotate(10_000.0, true, 0));
     }
 }
