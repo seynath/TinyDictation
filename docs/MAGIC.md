@@ -1,7 +1,9 @@
 # Magic backlog — convenience features beyond raw transcription
 
 Design rule: every magic must work **fully offline**, add **no account**, and
-keep the app small. Status counts are honest for the Windows v0.4 build.
+keep the app small. Status counts are honest for the Windows v0.4.1 build (UX smoothness pass:
+watchdog mid-hold fix, non-blocking insert, same-session double-tap lock,
+foreground-monitor pill, dashboard keyboard navigation — see CHANGELOG.md).
 
 **Summary: 34 done · 1 partial · 2 todo (37 total)**
 

@@ -15,7 +15,7 @@ $files = @(
   @{ Name="gu-bn-pa-si-or-as.tzf.gz"; Sha256="5199fb8981ed019731d7baa1b078043607814b9c10ee76f0ef741a4583d9c83d" },
   @{ Name="en-es-it-pt.tzf.gz";       Sha256="7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20" },
   @{ Name="silero_vad.onnx.gz";       Sha256="4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13" },
-  @{ Name="tinylid.bin.gz";           Sha256="3c5a84e8ef21c8245f07a9fe1f3ea2c0bf1366b2a2db7ecc26668d491ecf8e79" },
+  @{ Name="tinylid.bin.gz";           Sha256="40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876" },
   @{ Name="tinypar.tpar.gz";          Sha256="e8b35212b43fd673de7fd86ced813fe44a2b126132a52b1c394d227e04917f4c" }
 )
 foreach ($f in $files) {

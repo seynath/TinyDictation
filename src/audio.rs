@@ -7,6 +7,7 @@ pub struct Mic {
     _stream: cpal::Stream,
     pub rx: Receiver<Vec<f32>>,
     pub level_rx: Receiver<f32>,
+    pub error_rx: Receiver<String>,
 }
 
 /// Names of available input devices, in host order, de-duplicated.
@@ -41,7 +42,7 @@ pub fn start(gain: f32, auto_gain: bool, device_name: &str) -> Result<Mic, Strin
     };
     let device = chosen
         .or_else(|| host.default_input_device())
-        .ok_or("no microphone found")?;
+        .ok_or("No microphone found — plug one in or pick one in Settings → Microphone")?;
     let config = device
         .default_input_config()
         .map_err(|e| format!("mic config: {e}"))?;
@@ -88,7 +89,11 @@ pub fn start(gain: f32, auto_gain: bool, device_name: &str) -> Result<Mic, Strin
         }
     };
 
-    let err_fn = |e| eprintln!("mic stream error: {e}");
+    let (etx, error_rx) = channel::<String>();
+    let err_fn = move |e| {
+        eprintln!("mic stream error: {e}");
+        let _ = etx.send(format!("Microphone stopped ({e}) — check the device, then dictate again"));
+    };
     let stream = match config.sample_format() {
         cpal::SampleFormat::F32 => {
             let mut cb = make_cb(tx, ltx);
@@ -131,7 +136,7 @@ pub fn start(gain: f32, auto_gain: bool, device_name: &str) -> Result<Mic, Strin
     .map_err(|e| format!("mic stream: {e}"))?;
 
     stream.play().map_err(|e| format!("mic play: {e}"))?;
-    Ok(Mic { _stream: stream, rx, level_rx })
+    Ok(Mic { _stream: stream, rx, level_rx, error_rx })
 }
 
 /// Soft-knee limiter: linear below 0.85, asymptotic to ±1 above it, so

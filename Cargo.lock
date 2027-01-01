@@ -756,7 +756,7 @@ version = "0.1.0"
 
 [[package]]
 name = "tinydictation"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "cpal",
  "flate2",

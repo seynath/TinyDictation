@@ -26,7 +26,8 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WP
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
-    GetStockObject, GetTextExtentPoint32W, InvalidateRect, RoundRect, SelectObject, SetBkMode, NULL_BRUSH,
+    GetMonitorInfoW, GetStockObject, GetTextExtentPoint32W, InvalidateRect, MonitorFromWindow,
+    RoundRect, SelectObject, SetBkMode, MONITORINFO, MONITOR_DEFAULTTONEAREST, NULL_BRUSH,
     SetTextColor, SetWindowRgn, TextOutW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE,
     HBRUSH, HGDIOBJ, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
@@ -44,7 +45,7 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
 };
-use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_SELECTED};
+use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_TRAY: u32 = WM_APP + 1;
@@ -55,6 +56,7 @@ const WM_CAPTURE_UPDATE: u32 = WM_APP + 12;
 const WM_OPEN_DASHBOARD: u32 = WM_APP + 13; // wparam = page
 const WM_TOGGLE_PAUSE: u32 = WM_APP + 14;
 const WM_PANIC_DISABLE: u32 = WM_APP + 15;
+const WM_STOP_RECORDING: u32 = WM_APP + 16;
 const TIMER_WATCHDOG: usize = 3;
 const TIMER_DASH: usize = 4;
 const ID_LANG_SI: usize = 101;
@@ -214,6 +216,10 @@ static DASH_KEYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static PILL_ALPHA: AtomicU32 = AtomicU32::new(243);
 static PILL_FADE_TARGET: AtomicU32 = AtomicU32::new(243);
 static HISTORY_FILTERED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static PILL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static WORKER_BUSY: AtomicBool = AtomicBool::new(true);
+static TAP_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 fn preset_id(name: &str) -> u8 {
     match name {
@@ -485,7 +491,7 @@ pub fn run(show_dashboard: bool) {
             hInstance: instance.into(),
             lpszClassName: PCWSTR(corr_class.as_ptr()),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: HBRUSH(6 as *mut _), // COLOR_WINDOW + 1
+            hbrBackground: CreateSolidBrush(COLORREF(0x001d1612)),
             ..Default::default()
         };
         RegisterClassW(&cwc);
@@ -521,6 +527,12 @@ pub fn run(show_dashboard: bool) {
         install_hooks();
         SetTimer(hwnd, TIMER_WATCHDOG, 1000, None);
         debug_log("hook installed, entering message loop");
+        // Worker may have posted Ready/Error before MAIN_HWND existed.
+        let _ = PostMessageW(hwnd, WM_WORKER, WPARAM(0), LPARAM(0));
+        TASKBAR_CREATED.store(
+            RegisterWindowMessageW(PCWSTR(wide("TaskbarCreated").as_ptr())),
+            Ordering::SeqCst,
+        );
         eprintln!("TinyDictation running. Hold the shortcut to dictate; tray icon for menu.");
         if show_onboarding {
             open_onboarding();
@@ -536,18 +548,27 @@ pub fn run(show_dashboard: bool) {
                 state.lang_badge = "TinyDictation".to_string();
             }
             show_pill(true);
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(4000));
-                if !RECORDING.load(Ordering::SeqCst) {
-                    show_pill(false);
-                }
-            });
+            schedule_hide_pill(4000);
         }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            // Tab / Enter / Esc navigation inside our own windows.
+            let mut handled = false;
+            for slot in [&DASH_HWND, &ONBOARD_HWND, &HISTORY_HWND, &SETTINGS_HWND, &CORR_HWND] {
+                let w = slot.load(Ordering::SeqCst);
+                if w != 0 {
+                    let win = HWND(w as *mut _);
+                    if IsWindowVisible(win).as_bool() && IsDialogMessageW(win, &msg).as_bool() {
+                        handled = true;
+                        break;
+                    }
+                }
+            }
+            if !handled {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
         reset_key_state("quit");
         remove_hooks();
@@ -558,13 +579,25 @@ pub fn run(show_dashboard: bool) {
 /// Pill size for a given number of text rows (2..=6), bottom-center.
 fn pill_geometry(rows: i32) -> (i32, i32, i32, i32) {
     unsafe {
+        // Pill belongs on the monitor the user is dictating into, not
+        // always the primary (multi-monitor setups).
         let mut area = RECT::default();
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut area as *mut _ as *mut core::ffi::c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
+        let fg = GetForegroundWindow();
+        let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !mon.0.is_null() && GetMonitorInfoW(mon, &mut info).as_bool() {
+            area = info.rcWork;
+        } else {
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut area as *mut _ as *mut core::ffi::c_void),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
         let w = scaled(680).min(area.right - area.left - 32);
         let h = scaled(46) + rows.clamp(2, 6) * scaled(25) + scaled(14);
         let x = area.left + (area.right - area.left - w) / 2;
@@ -669,6 +702,7 @@ unsafe fn remove_tray_icon(hwnd: HWND) {
 // ---------- worker thread: mic + ASR (engines resident) ----------
 
 fn worker(cmd_rx: Receiver<Cmd>, ui_tx: Sender<UiEvent>, preload: Vec<&'static str>) {
+    WORKER_BUSY.store(true, Ordering::SeqCst);
     let mut engines: HashMap<String, asr::Engine> = HashMap::new();
     let mut lid: Option<tinyasr::lid::Model> = None;
     for lang in preload {
@@ -689,10 +723,13 @@ fn worker(cmd_rx: Receiver<Cmd>, ui_tx: Sender<UiEvent>, preload: Vec<&'static s
         }
     }
 
+    WORKER_BUSY.store(false, Ordering::SeqCst);
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
             Cmd::TranscribeFile { path, lang, opts, vocabulary } => {
+                WORKER_BUSY.store(true, Ordering::SeqCst);
                 let result = transcribe_file(&mut engines, &path, &lang, opts, &vocabulary);
+                WORKER_BUSY.store(false, Ordering::SeqCst);
                 match result {
                     Ok((txt_path, words)) => {
                         let _ = ui_tx.send(UiEvent::FileDone { txt_path, words });
@@ -774,7 +811,14 @@ fn worker(cmd_rx: Receiver<Cmd>, ui_tx: Sender<UiEvent>, preload: Vec<&'static s
                     while let Ok(level) = mic.level_rx.try_recv() {
                         peak = peak.max(level);
                     }
-                    if peak > 0.0 && last_level_sent.elapsed() >= Duration::from_millis(80) {
+                    if !stopping {
+                        if let Ok(err) = mic.error_rx.try_recv() {
+                            let _ = ui_tx.send(UiEvent::Error(err));
+                            notify_ui();
+                            stopping = true;
+                        }
+                    }
+                    if last_level_sent.elapsed() >= Duration::from_millis(50) {
                         let _ = ui_tx.send(UiEvent::Level(peak));
                         peak = 0.0;
                         last_level_sent = Instant::now();
@@ -808,9 +852,9 @@ fn worker(cmd_rx: Receiver<Cmd>, ui_tx: Sender<UiEvent>, preload: Vec<&'static s
 
                     let mut processed = false;
                     while session.is_some()
-                        && (audio_buf.len() >= 5_120 || (stopping && !audio_buf.is_empty()))
+                        && (audio_buf.len() >= 2_560 || (stopping && !audio_buf.is_empty()))
                     {
-                        let n = audio_buf.len().min(5_120);
+                        let n = audio_buf.len().min(2_560);
                         let block: Vec<f32> = audio_buf.drain(..n).collect();
                         seg_samples += n as u64;
                         let (committed, partial) = session.as_mut().unwrap().push(&block);
@@ -850,7 +894,7 @@ fn worker(cmd_rx: Receiver<Cmd>, ui_tx: Sender<UiEvent>, preload: Vec<&'static s
                     if processed {
                         let display = acc.display();
                         if display != last_display
-                            && last_partial_sent.elapsed() >= Duration::from_millis(120)
+                            && last_partial_sent.elapsed() >= Duration::from_millis(90)
                         {
                             let (solid, tail) = acc.parts();
                             let _ = ui_tx.send(UiEvent::Partial {
@@ -1024,7 +1068,10 @@ fn notify_ui() {
 // ---------- recording control (UI thread) ----------
 
 fn start_recording(locked: bool) {
-    debug_log("start_recording");
+    if WORKER_BUSY.load(Ordering::SeqCst) {
+        pill_message("⏳ Still loading / busy transcribing a file — try again in a moment");
+        return;
+    }
     let app = insert::foreground_exe();
     let mut guard = STATE.lock().unwrap();
     let Some(state) = guard.as_mut() else { return };
@@ -1051,7 +1098,11 @@ fn start_recording(locked: bool) {
     state.locked = locked;
     state.pill_solid.clear();
     state.pill_tail.clear();
-    state.pill_status = "Listening…".into();
+    state.pill_status = if state.ready.is_empty() {
+        "Loading model… keep holding".into()
+    } else {
+        "Listening…".into()
+    };
     state.levels.clear();
     state.words = 0;
     state.started_at = Some(Instant::now());
@@ -1084,7 +1135,7 @@ fn start_recording(locked: bool) {
     unsafe {
         let main = MAIN_HWND.load(Ordering::SeqCst);
         if main != 0 {
-            SetTimer(HWND(main as *mut _), TIMER_ID, 250, None);
+            SetTimer(HWND(main as *mut _), TIMER_ID, 120, None);
         }
     }
     unsafe { update_tray_icon() };
@@ -1107,6 +1158,12 @@ fn stop_recording(cancel: bool) {
         let _ = tx.send(if cancel { Cmd::Cancel } else { Cmd::Stop });
     }
     drop(guard);
+    unsafe {
+        let main = MAIN_HWND.load(Ordering::SeqCst);
+        if main != 0 {
+            let _ = KillTimer(HWND(main as *mut _), TIMER_ID);
+        }
+    }
     // Dictation end/cancel: never leave a modifier stranded in the OS.
     insert::release_all_modifiers();
     unsafe { update_tray_icon() };
@@ -1120,7 +1177,20 @@ fn pill_rows_for(text_chars: usize) -> i32 {
     lines.clamp(2, 6)
 }
 
+fn schedule_hide_pill(ms: u64) {
+    let gen = PILL_GEN.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ms));
+        if !RECORDING.load(Ordering::SeqCst) && PILL_GEN.load(Ordering::SeqCst) == gen {
+            show_pill(false);
+        }
+    });
+}
+
 fn show_pill(show: bool) {
+    if show {
+        PILL_GEN.fetch_add(1, Ordering::SeqCst);
+    }
     let pill = PILL_HWND.load(Ordering::SeqCst);
     if pill == 0 {
         return;
@@ -1370,7 +1440,20 @@ fn watchdog_tick() {
 
 fn chord_pressed() {
     *PRESS_AT.lock().unwrap() = Some(Instant::now());
-    if LOCKED.load(Ordering::SeqCst) {
+    if RECORDING.load(Ordering::SeqCst) && !LOCKED.load(Ordering::SeqCst)
+        && LAST_TAP.lock().unwrap().is_some()
+    {
+        // Second tap inside the window: lock the SAME session (no mic
+        // gap, no fragment insert from tap 1).
+        TAP_GEN.fetch_add(1, Ordering::SeqCst);
+        *LAST_TAP.lock().unwrap() = None;
+        LOCKED.store(true, Ordering::SeqCst);
+        if let Some(state) = STATE.lock().unwrap().as_mut() {
+            state.locked = true;
+            state.pill_status = "🔒 Hands-free — press the shortcut again to finish".into();
+        }
+        repaint_pill();
+    } else if LOCKED.load(Ordering::SeqCst) {
         stop_recording(false); // press while locked = finish
     } else if !RECORDING.load(Ordering::SeqCst) {
         start_recording(false);
@@ -1399,8 +1482,34 @@ fn chord_released() {
                 }
                 *LAST_TAP.lock().unwrap() = None;
             } else {
+                // Defer the stop for the double-tap window; a second
+                // tap locks this same session instead.
                 *LAST_TAP.lock().unwrap() = Some(now);
-                stop_recording(false);
+                let gen = TAP_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+                if let Some(state) = STATE.lock().unwrap().as_mut() {
+                    state.pill_status = "Tap again for hands-free lock…".into();
+                }
+                repaint_pill();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if TAP_GEN.load(Ordering::SeqCst) == gen
+                        && RECORDING.load(Ordering::SeqCst)
+                        && !LOCKED.load(Ordering::SeqCst)
+                    {
+                        *LAST_TAP.lock().unwrap() = None;
+                        let main = MAIN_HWND.load(Ordering::SeqCst);
+                        if main != 0 {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(main as *mut _),
+                                    WM_STOP_RECORDING,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                });
             }
         } else {
             stop_recording(false);
@@ -1657,6 +1766,23 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             undo_last();
             LRESULT(0)
         }
+        WM_STOP_RECORDING => {
+            stop_recording(false);
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            repaint_pill();
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            // Resume from sleep: mic stream may be dead; finalize what
+            // we have instead of listening forever.
+            if wparam.0 == 0x12 && RECORDING.load(Ordering::SeqCst) {
+                stop_recording(false);
+                pill_message("💤 Resumed from sleep — dictation finalized");
+            }
+            LRESULT(1)
+        }
         WM_COMMAND => {
             handle_menu(hwnd, wparam.0 & 0xffff);
             LRESULT(0)
@@ -1665,7 +1791,15 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            if msg != 0 && msg == TASKBAR_CREATED.load(Ordering::SeqCst) {
+                // Explorer restarted: tray icon is gone, re-add it.
+                unsafe { add_tray_icon(hwnd) };
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
     }
 }
 
@@ -1699,6 +1833,15 @@ unsafe fn layout_lines(
     tail: &str,
     max_width: i32,
 ) -> Vec<Vec<(String, bool)>> {
+    // Truncate BEFORE splitting: long dictations must not make every
+    // repaint O(full text).
+    let solid_owned;
+    let solid = if solid.chars().count() > 1600 {
+        solid_owned = solid.chars().skip(solid.chars().count() - 1600).collect::<String>();
+        &solid_owned
+    } else {
+        solid
+    };
     let mut words: Vec<(String, bool)> = Vec::new();
     for (text, is_tail) in [(solid, false), (tail, true)] {
         for (i, para) in text.split('\n').enumerate() {
@@ -1985,12 +2128,7 @@ fn drain_ui_events() {
                 }
                 RECORDING.store(false, Ordering::SeqCst);
                 show_pill(true);
-                std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_millis(3500));
-                    if !RECORDING.load(Ordering::SeqCst) {
-                        show_pill(false);
-                    }
-                });
+                schedule_hide_pill(3500);
             }
             UiEvent::Detected { lang, prob } => {
                 debug_log(&format!("tinylid detected {lang} p={prob:.2}"));
@@ -2015,12 +2153,7 @@ fn drain_ui_events() {
                 }
                 show_pill(true);
                 open_path(std::path::Path::new(&txt_path));
-                std::thread::spawn(|| {
-                    std::thread::sleep(Duration::from_millis(5000));
-                    if !RECORDING.load(Ordering::SeqCst) {
-                        show_pill(false);
-                    }
-                });
+                schedule_hide_pill(5000);
             }
             UiEvent::MicTest { peak, ok, msg } => {
                 let onboard = ONBOARD_HWND.load(Ordering::SeqCst);
@@ -2080,7 +2213,8 @@ fn finish_dictation(raw: String, lang: String, app: String) {
 
     if text.trim().is_empty() {
         config::clear_draft();
-        show_pill(false);
+        // Silent hide reads as "it ate my words". Say what happened.
+        pill_message("🎙 Didn't catch that — hold the shortcut and speak a little longer");
         return;
     }
     let words = text.split_whitespace().count();
@@ -2113,6 +2247,23 @@ fn finish_dictation(raw: String, lang: String, app: String) {
         }
     }
     repaint_pill();
+    let fg = insert::foreground_exe();
+    if !app.is_empty() && !fg.is_empty() && !fg.eq_ignore_ascii_case(&app) {
+        // Focus moved while finishing: don't paste into the wrong app.
+        let copied = insert::copy_to_clipboard(&text);
+        if let Some(state) = STATE.lock().unwrap().as_mut() {
+            state.pill_status = if copied {
+                format!("⚠ Focus moved to {fg} — text copied to clipboard (Ctrl+V) and saved in History")
+            } else {
+                "⚠ Focus moved — text saved in History".into()
+            };
+            state.pill_solid.clear();
+        }
+        show_pill(true);
+        schedule_hide_pill(5000);
+        refresh_history_window();
+        return;
+    }
     match insert::insert_text(&text, &method) {
         Ok(how) => {
             eprintln!("inserted via {how} into {app}: {text}");
@@ -2126,12 +2277,7 @@ fn finish_dictation(raw: String, lang: String, app: String) {
             if sound {
                 sound_cue(660);
             }
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(1800));
-                if !RECORDING.load(Ordering::SeqCst) {
-                    show_pill(false);
-                }
-            });
+            schedule_hide_pill(1800);
         }
         Err(err) => {
             let copied = insert::copy_to_clipboard(&text);
@@ -2147,12 +2293,7 @@ fn finish_dictation(raw: String, lang: String, app: String) {
                 state.pill_solid.clear();
             }
             show_pill(true);
-            std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(5000));
-                if !RECORDING.load(Ordering::SeqCst) {
-                    show_pill(false);
-                }
-            });
+            schedule_hide_pill(5000);
         }
     }
     refresh_history_window();
@@ -2202,12 +2343,7 @@ fn pill_message(msg: &str) {
         state.confirm = true;
     }
     show_pill(true);
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_millis(2600));
-        if !RECORDING.load(Ordering::SeqCst) {
-            show_pill(false);
-        }
-    });
+    schedule_hide_pill(2600);
 }
 
 unsafe fn show_tray_menu(hwnd: HWND) {
@@ -2232,7 +2368,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     let item = |id: usize, label: String| {
         let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(wide(&label).as_ptr()));
     };
-    item(ID_OPEN_DASH, "Open TinyDictation".into());
+    let _ = AppendMenuW(menu, MF_STRING | MF_DEFAULT, ID_OPEN_DASH, PCWSTR(wide("Open TinyDictation").as_ptr()));
     item(ID_HISTORY, "History…".into());
     item(ID_SHORTCUTS, "Shortcuts…".into());
     item(ID_SETTINGS, format!("Settings…  (shortcut: {chord})"));
@@ -2253,7 +2389,7 @@ unsafe fn show_tray_menu(hwnd: HWND) {
     item(ID_UNDO, "Undo last dictation  (Ctrl+Alt+Z)".into());
     item(ID_PAUSE, if paused { "▶ Resume dictation".into() } else { "⏸ Pause dictation".into() });
     item(ID_CONFIG, "Settings / dictionary / snippets (JSON)".into());
-    item(ID_STATS, stats);
+    let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_STATS, PCWSTR(wide(&stats).as_ptr()));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     item(ID_QUIT, "Quit".into());
 
@@ -2445,7 +2581,7 @@ fn open_correction_dialog() {
         let x = area.left + (area.right - area.left - w) / 2;
         let y = area.top + (area.bottom - area.top - h) / 2;
         let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOPMOST,
+            WINDOW_EX_STYLE(0),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(wide("Teach TinyDictation a word").as_ptr()),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
@@ -2498,6 +2634,25 @@ unsafe fn edit_text(hwnd_isize: isize) -> String {
 
 unsafe extern "system" fn correction_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COL_TEXT);
+            LRESULT(GetStockObject(NULL_BRUSH).0 as isize)
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COL_TEXT);
+            static LEGACY_BRUSH: AtomicIsize = AtomicIsize::new(0);
+            let mut brush = LEGACY_BRUSH.load(Ordering::SeqCst);
+            if brush == 0 {
+                brush = CreateSolidBrush(COLORREF(0x00241b14)).0 as isize;
+                LEGACY_BRUSH.store(brush, Ordering::SeqCst);
+            }
+            LRESULT(brush)
+        }
+
         WM_COMMAND => {
             match wparam.0 & 0xffff {
                 ID_CORR_SAVE => {
@@ -2564,11 +2719,16 @@ fn make_child_ex(
 ) -> HWND {
     unsafe {
         let instance = GetModuleHandleW(None).unwrap();
+        let tab = if matches!(class, "BUTTON" | "EDIT" | "LISTBOX" | "COMBOBOX") {
+            WS_TABSTOP
+        } else {
+            WINDOW_STYLE(0)
+        };
         let child = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             PCWSTR(wide(class).as_ptr()),
             PCWSTR(wide(text).as_ptr()),
-            WS_CHILD | WS_VISIBLE | style,
+            WS_CHILD | WS_VISIBLE | tab | style,
             scaled(x),
             scaled(y),
             scaled(w),
@@ -2595,11 +2755,14 @@ fn centered_window(class: &str, title: &str, w: i32, h: i32) -> Option<HWND> {
             Some(&mut area as *mut _ as *mut core::ffi::c_void),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
-        let (w, h) = (scaled(w), scaled(h));
+        let (w, h) = (
+            scaled(w).min(area.right - area.left),
+            scaled(h).min(area.bottom - area.top),
+        );
         let x = area.left + (area.right - area.left - w) / 2;
         let y = area.top + (area.bottom - area.top - h) / 2;
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST,
+            WINDOW_EX_STYLE(0),
             PCWSTR(wide(class).as_ptr()),
             PCWSTR(wide(title).as_ptr()),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
@@ -2877,6 +3040,25 @@ fn show_history_detail(hwnd: HWND) {
 
 unsafe extern "system" fn history_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COL_TEXT);
+            LRESULT(GetStockObject(NULL_BRUSH).0 as isize)
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COL_TEXT);
+            static LEGACY_BRUSH: AtomicIsize = AtomicIsize::new(0);
+            let mut brush = LEGACY_BRUSH.load(Ordering::SeqCst);
+            if brush == 0 {
+                brush = CreateSolidBrush(COLORREF(0x00241b14)).0 as isize;
+                LEGACY_BRUSH.store(brush, Ordering::SeqCst);
+            }
+            LRESULT(brush)
+        }
+
         WM_COMMAND => {
             let id = wparam.0 & 0xffff;
             let notify = (wparam.0 >> 16) & 0xffff;
@@ -3220,6 +3402,25 @@ fn refresh_settings(hwnd: HWND) {
 
 unsafe extern "system" fn settings_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COL_TEXT);
+            LRESULT(GetStockObject(NULL_BRUSH).0 as isize)
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COL_TEXT);
+            static LEGACY_BRUSH: AtomicIsize = AtomicIsize::new(0);
+            let mut brush = LEGACY_BRUSH.load(Ordering::SeqCst);
+            if brush == 0 {
+                brush = CreateSolidBrush(COLORREF(0x00241b14)).0 as isize;
+                LEGACY_BRUSH.store(brush, Ordering::SeqCst);
+            }
+            LRESULT(brush)
+        }
+
         WM_CAPTURE_UPDATE => {
             let mode = CAPTURE_MODE.load(Ordering::SeqCst);
             let captured = CAPTURED.lock().unwrap().clone();
@@ -3491,6 +3692,25 @@ fn open_onboarding() {
 
 unsafe extern "system" fn onboarding_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COL_TEXT);
+            LRESULT(GetStockObject(NULL_BRUSH).0 as isize)
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COL_TEXT);
+            static LEGACY_BRUSH: AtomicIsize = AtomicIsize::new(0);
+            let mut brush = LEGACY_BRUSH.load(Ordering::SeqCst);
+            if brush == 0 {
+                brush = CreateSolidBrush(COLORREF(0x00241b14)).0 as isize;
+                LEGACY_BRUSH.store(brush, Ordering::SeqCst);
+            }
+            LRESULT(brush)
+        }
+
         WM_COMMAND => {
             match wparam.0 & 0xffff {
                 ID_O_MIC_TEST => {
@@ -3579,6 +3799,7 @@ const DASH_PAGES: [&str; 7] = [
 ];
 const ID_NAV_BASE: usize = 700; // +page
 const ID_D_STATUS: usize = 799;
+const ID_D_HOME_STATUS: usize = 798;
 const ID_D_TRY: usize = 720;
 const ID_D_MIC_LEVEL: usize = 721;
 const ID_D_MIC_TEST: usize = 722;
@@ -3631,6 +3852,13 @@ fn dash_cfg() -> Option<config::Config> {
 fn open_dashboard(page: u8) {
     debug_log(&format!("open_dashboard page={page}"));
     unsafe {
+        let fg = GetForegroundWindow();
+        let dash = DASH_HWND.load(Ordering::SeqCst);
+        if !fg.0.is_null() && fg.0 as isize != dash {
+            PREV_FOREGROUND.store(fg.0 as isize, Ordering::SeqCst);
+        }
+    }
+    unsafe {
         let existing = DASH_HWND.load(Ordering::SeqCst);
         if existing != 0 {
             let hwnd = HWND(existing as *mut _);
@@ -3668,11 +3896,29 @@ fn refresh_dashboard() {
     }
     unsafe {
         let hwnd = HWND(existing as *mut _);
+        // Never rebuild here: destroying children steals focus from
+        // the Try-it box mid-dictation. Update the status line only.
         if DASH_PAGE.load(Ordering::SeqCst) == 0 && IsWindowVisible(hwnd).as_bool() {
-            rebuild_dashboard(hwnd);
-        } else {
-            let _ = InvalidateRect(hwnd, None, false);
+            if let Ok(label) = GetDlgItem(hwnd, ID_D_HOME_STATUS as i32) {
+                let text = {
+                    let guard = STATE.lock().unwrap();
+                    match guard.as_ref() {
+                        Some(s) if s.cfg.paused => "⏸ Paused".to_string(),
+                        Some(s) if s.recording && s.locked => {
+                            "● Recording (hands-free) — press shortcut to finish".into()
+                        }
+                        Some(s) if s.recording => "● Recording… release to insert".into(),
+                        Some(s) if s.ready.is_empty() => "◌ Loading model…".into(),
+                        Some(s) => format!("● Ready — {} loaded · fully offline", s.ready.join(" + ")),
+                        None => String::new(),
+                    }
+                };
+                if get_text(label, 256) != text {
+                    set_text(label, &text);
+                }
+            }
         }
+        let _ = InvalidateRect(hwnd, None, false);
     }
 }
 
@@ -3823,7 +4069,8 @@ fn build_home(hwnd: HWND, try_text: &str) {
     } else {
         format!("● Ready — {} loaded · fully offline", ready.join(" + "))
     };
-    dash_heading(hwnd, &status, 272, 98, 752);
+    make_child_ex(hwnd, "STATIC", &status, WINDOW_STYLE(0), 272, 98, 752, 26,
+        ID_D_HOME_STATUS, "Segoe UI Variable Display", 12, 600);
     dash_label(
         hwnd,
         &format!(
@@ -3869,6 +4116,7 @@ fn build_home(hwnd: HWND, try_text: &str) {
         dash_label(hwnd, label, x, 514, 208, 20, 0, true);
     }
     // Recent history preview.
+    dash_label(hwnd, "", 272, 696, 752, 20, ID_D_STATUS, true);
     dash_heading(hwnd, "Recent", 272, 568, 200);
     let list = dash_list(hwnd, ID_D_RECENT, 272, 596, 752, 84);
     unsafe {
@@ -4129,7 +4377,7 @@ fn build_settings_page(hwnd: HWND) {
 }
 
 fn build_about_page(hwnd: HWND) {
-    dash_heading(hwnd, "TinyDictation 0.4.0", 272, 98, 752);
+    dash_heading(hwnd, "TinyDictation 0.4.1", 272, 98, 752);
     dash_label(
         hwnd,
         "Fully offline voice dictation for සිංහල + English. No cloud, no account, no telemetry; audio is never stored.",
@@ -4279,6 +4527,20 @@ unsafe fn dash_draw_button(dis: &DRAWITEMSTRUCT) {
     if font != 0 {
         SelectObject(dis.hDC, old_font);
     }
+    if dis.itemState.0 & ODS_FOCUS.0 != 0 {
+        let focus_pen = CreatePen(PS_SOLID, 1, COL_ACCENT);
+        let ob2 = SelectObject(dis.hDC, GetStockObject(NULL_BRUSH));
+        let op2 = SelectObject(dis.hDC, HGDIOBJ(focus_pen.0));
+        let _ = RoundRect(
+            dis.hDC,
+            r.left + scaled(3), r.top + scaled(3),
+            r.right - scaled(3), r.bottom - scaled(3),
+            scaled(8), scaled(8),
+        );
+        SelectObject(dis.hDC, ob2);
+        SelectObject(dis.hDC, op2);
+        let _ = DeleteObject(HGDIOBJ(focus_pen.0));
+    }
 }
 
 fn dash_capture_update(hwnd: HWND, aborted: bool) {
@@ -4412,6 +4674,9 @@ unsafe extern "system" fn dashboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             LRESULT(brush)
         }
         WM_TIMER if wparam.0 == TIMER_DASH => {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return LRESULT(0);
+            }
             // Hover tracking for owner-drawn buttons.
             let mut pt = windows::Win32::Foundation::POINT::default();
             let _ = GetCursorPos(&mut pt);
@@ -4438,7 +4703,10 @@ unsafe extern "system" fn dashboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
                         .unwrap_or(0.0);
                     let filled = (level.clamp(0.0, 1.0) * 10.0).round() as usize;
                     let bars: String = (0..10).map(|i| if i < filled { '▮' } else { '▯' }).collect();
-                    set_text(label, &format!("Mic level {bars} {:.0}%", level * 100.0));
+                    let text = format!("Mic level {bars} {:.0}%", level * 100.0);
+                    if get_text(label, 128) != text {
+                        set_text(label, &text);
+                    }
                 }
             }
             LRESULT(0)
@@ -4468,6 +4736,12 @@ unsafe extern "system" fn dashboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 }
 
 fn dash_command(hwnd: HWND, id: usize, notify: usize) {
+    if id == 2 {
+        // Esc: back to tray.
+        end_capture("dashboard Esc");
+        unsafe { let _ = ShowWindow(hwnd, SW_HIDE); }
+        return;
+    }
     let page = DASH_PAGE.load(Ordering::SeqCst);
     unsafe {
         match id {

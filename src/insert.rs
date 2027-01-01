@@ -81,7 +81,8 @@ pub fn focus_is_password() -> bool {
 mod win {
     use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -172,16 +173,18 @@ mod win {
         }
     }
 
-    pub fn send_ctrl_v() {
+    pub fn send_ctrl_v() -> bool {
         let inputs = [
             key(VK_CONTROL, false),
             key(VK_V, false),
             key(VK_V, true),
             key(VK_CONTROL, true),
         ];
-        unsafe {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        }
+        unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) as usize == inputs.len() }
+    }
+
+    pub fn clipboard_sequence() -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
     }
 
     pub fn press_enter() {
@@ -305,17 +308,36 @@ pub fn insert_text(text: &str, method: &str) -> Result<&'static str, String> {
                 // If the user is still physically holding Win/Alt from
                 // the dictation chord, Ctrl+V would land as Win+Ctrl+V.
                 win::release_all_modifiers();
-                win::send_ctrl_v();
+                let pasted = win::send_ctrl_v();
                 win::release_all_modifiers();
+                if !pasted {
+                    // UIPI/elevated target swallowed the paste.
+                    win::release_all_modifiers();
+                    win::type_unicode(text);
+                    win::release_all_modifiers();
+                    return Ok("type (paste blocked)");
+                }
+                let seq = win::clipboard_sequence();
                 // Slow apps (Electron, browsers) may read the clipboard
                 // late; restoring too early pastes the OLD clipboard and
                 // the dictation looks lost. Scale the wait with length.
-                let wait_ms = 350 + (text.chars().count() as u64 / 4).min(1200);
-                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                // Restore previous clipboard text (non-text formats are not
-                // preserved in v0.1; documented in README).
+                // Restore the previous clipboard AFTER slow apps have
+                // read ours — but on a side thread: sleeping here froze
+                // the UI thread (and the low-level keyboard hook on it)
+                // for up to 1.5 s after every dictation. Only restore
+                // if the clipboard still holds our text (the user may
+                // have copied something else meanwhile).
                 if let Some(prev) = saved {
-                    let _ = win::set_clipboard_text(&prev);
+                    let ours = text.to_string();
+                    let wait_ms = 350 + (text.chars().count() as u64 / 4).min(1200);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+                        if win::clipboard_sequence() == seq
+                            && win::get_clipboard_text().as_deref() == Some(ours.as_str())
+                        {
+                            let _ = win::set_clipboard_text(&prev);
+                        }
+                    });
                 }
                 return Ok("paste");
             }

@@ -1,6 +1,6 @@
 # Build the portable zip: exe + si/en/aux models (.gz) + config template + licences.
-# Usage: powershell -ExecutionPolicy Bypass -File installer\package-portable.ps1 [-Version 0.4.0]
-param([string]$Version = "0.4.0")
+# Usage: powershell -ExecutionPolicy Bypass -File installer\package-portable.ps1 [-Version 0.4.1]
+param([string]$Version = "0.4.1")
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $stage = Join-Path $root "dist\TinyDictation-$Version-portable"

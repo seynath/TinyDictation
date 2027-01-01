@@ -1,8 +1,8 @@
 ; TinyDictation installer (Inno Setup 6)
 ; Per-user install, no admin. Build via installer\build-installer.ps1
-; or: ISCC.exe /DMyAppVersion=0.4.0 installer\TinyDictation.iss
+; or: ISCC.exe /DMyAppVersion=0.4.1 installer\TinyDictation.iss
 #ifndef MyAppVersion
-  #define MyAppVersion "0.4.0"
+  #define MyAppVersion "0.4.1"
 #endif
 #define MyAppName "TinyDictation"
 #define MyAppExeName "tinydictation.exe"
@@ -25,6 +25,9 @@ OutputBaseFilename=TinyDictation-{#MyAppVersion}-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+AppMutex=TinyDictationSingleInstance
+CloseApplications=yes
+RestartApplications=yes
 UninstallDisplayName={#MyAppName}
 #if FileExists("..\assets\icon.ico")
 SetupIconFile=..\assets\icon.ico

@@ -1,0 +1,33 @@
+# Changelog
+
+## 0.4.1 — UX smoothness pass
+
+- **Critical:** the 1 s watchdog dropped the swallowed Win key mid-hold
+  (Windows' async key state never sees swallowed keys), chopping every
+  Ctrl+Win dictation into ~1 s restart loops. Swallowed keys are now
+  exempt from watchdog reconciliation; regression test added.
+- Insert no longer freezes the UI/keyboard hook for 0.35–1.55 s:
+  clipboard restore moved to a side thread and only restores if the
+  clipboard is still ours (sequence-number check).
+- Double-tap hands-free now locks the *same* session (no mic gap, no
+  fragment insert from the first tap).
+- Pill appears on the monitor you're dictating into; partials every
+  ~160 ms of audio; level meter decays in silence; stale hide-timers
+  can't blank a newer message.
+- Empty/silent dictation says "Didn't catch that" instead of silently
+  vanishing; pressing during model load / file transcription explains
+  itself; focus moving mid-insert copies to clipboard instead of
+  pasting into the wrong app.
+- Dashboard: Tab/Enter/Esc keyboard navigation + focus ring, no longer
+  always-on-top, no focus theft from the Try-it box while dictating,
+  Home status line, re-insert targets the previous app.
+- Tray: stats line disabled, Open is the default item; Explorer
+  restart re-adds the tray icon; sleep-resume finalizes recording;
+  mic disconnect mid-dictation is reported.
+- CI/Release: updated tinylid model checksum (upstream file changed;
+  verified the new file loads and detects language correctly).
+
+## 0.4.0
+
+Dashboard main window, icon, installer, Apache-2.0 open-source
+packaging, keyboard-hook fail-safes (stuck-Win fix).

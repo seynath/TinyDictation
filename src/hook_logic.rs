@@ -72,8 +72,14 @@ impl KeyTracker {
     /// Returns the dropped VKs.
     pub fn retain_physically_down(&mut self, is_down: impl Fn(u32) -> bool) -> Vec<u32> {
         let mut dropped = Vec::new();
-        self.pressed.retain(|(vk, _)| {
-            if is_down(*vk) {
+        self.pressed.retain(|(vk, swallowed)| {
+            // A swallowed keydown never reaches Windows' async key
+            // state, so GetAsyncKeyState reports it UP while it is
+            // physically held. Reconciling it would drop the chord
+            // ~1 s into every hold (v0.4.0 watchdog bug: dictation
+            // chopped into restart loops). Swallowed keys are paired
+            // with their keyup by the hook itself; trust that.
+            if *swallowed || is_down(*vk) {
                 true
             } else {
                 dropped.push(*vk);
@@ -270,10 +276,24 @@ mod tests {
     fn watchdog_drops_missed_keyups() {
         let mut t = KeyTracker::new();
         t.key_down(0xA2, false);
-        t.key_down(0x5B, true);
+        t.key_down(0x5B, false);
         let dropped = t.retain_physically_down(|vk| vk == 0xA2);
         assert_eq!(dropped, vec![0x5B]);
         assert!(!chord_satisfied(&t.vks(), 0, 0, &[]));
+    }
+
+    #[test]
+    fn watchdog_never_drops_swallowed_held_keys() {
+        // v0.4.0 regression: Ctrl+Win hold, Win swallowed so async
+        // state says up; watchdog must keep it or dictation restarts
+        // every second.
+        let mut t = KeyTracker::new();
+        t.key_down(0xA2, false);
+        t.key_down(0x5B, true);
+        let dropped = t.retain_physically_down(|vk| vk == 0xA2);
+        assert!(dropped.is_empty());
+        assert!(chord_satisfied(&t.vks(), 0, 0, &[]));
+        assert!(t.key_up(0x5B));
     }
 
     #[test]
