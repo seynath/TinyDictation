@@ -10,7 +10,7 @@ Messenger / dkaraush, Apache-2.0) — tiny INT4 speech models that run
 fast on an ordinary laptop CPU. The app itself is a ~2.5 MB native
 Rust tray app (no Electron).
 
-> Status: early (v0.4.1 prerelease). Windows first; Android IME
+> Status: early (v0.4.2 prerelease). Windows first; Android IME
 > and Mac are on the roadmap, sharing the same Rust core.
 
 <!-- Screenshots: TODO add docs/screenshots/pill.png, history.png, settings.png

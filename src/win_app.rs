@@ -40,7 +40,7 @@ use windows::Win32::System::Registry::{
     KEY_SET_VALUE, REG_SZ,
 };
 use windows::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OPENFILENAMEW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetAsyncKeyState, SetFocus};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, ShellExecuteW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
@@ -359,6 +359,14 @@ fn scaled(v: i32) -> i32 {
 }
 
 pub fn run(show_dashboard: bool) {
+    // Per-monitor DPI awareness: without it Windows bitmap-stretches
+    // the whole UI blurry at 125/150% and scaled() is a no-op.
+    unsafe {
+        use windows::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     // Crash log: a tray app must never die silently.
     std::panic::set_hook(Box::new(|info| {
         let path = config::base_dir().join("data").join("crash.log");
@@ -1804,7 +1812,14 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
 }
 
 fn make_font(face: &str, points: i32, weight: i32) -> windows::Win32::Graphics::Gdi::HFONT {
-    unsafe {
+    // Cached: dashboard rebuilds created ~30 fonts each and leaked
+    // them toward the 10k GDI-object limit.
+    static FONT_CACHE: Mutex<Option<HashMap<(String, i32, i32), isize>>> = Mutex::new(None);
+    let key = (face.to_string(), points, weight);
+    if let Some(cached) = FONT_CACHE.lock().unwrap().as_ref().and_then(|m| m.get(&key)) {
+        return windows::Win32::Graphics::Gdi::HFONT(*cached as *mut _);
+    }
+    let font = unsafe {
         CreateFontW(
             -scaled(points * 96 / 72),
             0,
@@ -1821,7 +1836,13 @@ fn make_font(face: &str, points: i32, weight: i32) -> windows::Win32::Graphics::
             (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
             PCWSTR(wide(face).as_ptr()),
         )
-    }
+    };
+    FONT_CACHE
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(key, font.0 as isize);
+    font
 }
 
 /// Word-wrap solid+tail into lines of (word, is_tail); only the last
@@ -2119,6 +2140,7 @@ fn drain_ui_events() {
                 }
                 debug_log("updating tray tooltip");
                 unsafe { update_tray_tooltip() };
+                refresh_dashboard();
                 debug_log("tray tooltip updated");
             }
             UiEvent::Error(err) => {
@@ -2297,6 +2319,7 @@ fn finish_dictation(raw: String, lang: String, app: String) {
         }
     }
     refresh_history_window();
+    refresh_dashboard();
 }
 
 /// Undo the last dictation: backspace exactly what was inserted, but only
@@ -2765,7 +2788,7 @@ fn centered_window(class: &str, title: &str, w: i32, h: i32) -> Option<HWND> {
             WINDOW_EX_STYLE(0),
             PCWSTR(wide(class).as_ptr()),
             PCWSTR(wide(title).as_ptr()),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             x,
             y,
             w,
@@ -4017,11 +4040,16 @@ fn dash_edit(hwnd: HWND, id: usize, text: &str, x: i32, y: i32, w: i32, h: i32, 
 }
 
 fn dash_list(hwnd: HWND, id: usize, x: i32, y: i32, w: i32, h: i32) -> HWND {
-    make_child_ex(
+    let list = make_child_ex(
         hwnd, "LISTBOX", "",
         WS_BORDER | WS_VSCROLL | WINDOW_STYLE(LBS_NOTIFY as u32),
         x, y, w, h, id, "Nirmala UI", 10, 400,
-    )
+    );
+    unsafe {
+        // Taller rows: touch target + Sinhala glyph clearance.
+        SendMessageW(list, LB_SETITEMHEIGHT, WPARAM(0), LPARAM(scaled(28) as isize));
+    }
+    list
 }
 
 fn dash_status(hwnd: HWND, text: &str) {
@@ -4138,7 +4166,12 @@ fn build_home(hwnd: HWND, try_text: &str) {
 
 fn build_history_page(hwnd: HWND) {
     dash_label(hwnd, "Search", 272, 100, 70, 22, 0, true);
-    dash_edit(hwnd, ID_D_HIST_SEARCH, "", 348, 96, 676, 30, false);
+    let search = dash_edit(hwnd, ID_D_HIST_SEARCH, "", 348, 96, 676, 30, false);
+    unsafe {
+        // EM_SETCUEBANNER placeholder.
+        SendMessageW(search, 0x1501, WPARAM(1),
+            LPARAM(wide("Search text or app…").as_ptr() as isize));
+    }
     dash_list(hwnd, ID_D_HIST_LIST, 272, 138, 752, 240);
     dash_edit(hwnd, ID_D_HIST_DETAIL, "", 272, 390, 752, 190, true);
     for (i, label) in ["Copy", "Re-insert", "Save edit (learn)", "Delete", "Export .txt"]
@@ -4377,7 +4410,7 @@ fn build_settings_page(hwnd: HWND) {
 }
 
 fn build_about_page(hwnd: HWND) {
-    dash_heading(hwnd, "TinyDictation 0.4.1", 272, 98, 752);
+    dash_heading(hwnd, "TinyDictation 0.4.2", 272, 98, 752);
     dash_label(
         hwnd,
         "Fully offline voice dictation for සිංහල + English. No cloud, no account, no telemetry; audio is never stored.",
@@ -4566,6 +4599,18 @@ fn dash_capture_update(hwnd: HWND, aborted: bool) {
             .map(|(vk, _, _)| *vk);
         match candidate {
             Some(vk) => {
+                if !confirm(
+                    hwnd,
+                    &format!(
+                        "Use {} (0x{vk:02X}) as your Fn key and switch hold-to-talk to Ctrl+Fn?",
+                        vk_name(vk)
+                    ),
+                ) {
+                    end_capture("fn candidate declined");
+                    rebuild_dashboard(hwnd);
+                    dash_status(hwnd, "Fn test: candidate declined, nothing changed.");
+                    return;
+                }
                 with_cfg(|cfg| {
                     cfg.fn_vk = vk;
                     cfg.shortcut_preset = "ctrl_fn".into();
@@ -4725,6 +4770,10 @@ unsafe extern "system" fn dashboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
             // Close minimises to tray; the app keeps dictating.
             end_capture("dashboard closed");
             let _ = ShowWindow(hwnd, SW_HIDE);
+            static TOLD_TRAY: AtomicBool = AtomicBool::new(false);
+            if !TOLD_TRAY.swap(true, Ordering::SeqCst) {
+                pill_message("TinyDictation keeps running in the tray — right-click its icon to quit");
+            }
             LRESULT(0)
         }
         WM_DESTROY => {
@@ -4735,7 +4784,28 @@ unsafe extern "system" fn dashboard_proc(hwnd: HWND, msg: u32, wparam: WPARAM, l
     }
 }
 
+fn page_is_dict_or_snippets(_hwnd: HWND) -> bool {
+    matches!(DASH_PAGE.load(Ordering::SeqCst), 2 | 3)
+}
+
+fn confirm(hwnd: HWND, text: &str) -> bool {
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            PCWSTR(wide(text).as_ptr()),
+            PCWSTR(wide("TinyDictation").as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+        )
+        .0 == 6 // IDYES
+    }
+}
+
 fn dash_command(hwnd: HWND, id: usize, notify: usize) {
+    if id == 1 && (page_is_dict_or_snippets(hwnd)) {
+        // Enter in an edit box = Add.
+        dash_command(hwnd, ID_D_ADD, 0);
+        return;
+    }
     if id == 2 {
         // Esc: back to tray.
         end_capture("dashboard Esc");
@@ -4770,6 +4840,9 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
             }
             ID_D_MIC_TEST => {
                 dash_status(hwnd, "Listening… say something");
+                if let Ok(btn) = GetDlgItem(hwnd, ID_D_MIC_TEST as i32) {
+                    let _ = EnableWindow(btn, false);
+                }
                 let (gain, whisper, device) = STATE
                     .lock()
                     .unwrap()
@@ -4797,8 +4870,11 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
                     };
                     let dash = DASH_HWND.load(Ordering::SeqCst);
                     if dash != 0 {
-                        if let Ok(label) = GetDlgItem(HWND(dash as *mut _), ID_D_MIC_LEVEL as i32) {
-                            set_text(label, &msg);
+                        // Status label, not the level meter (timer
+                        // rewrites the meter every 120 ms).
+                        dash_status(HWND(dash as *mut _), &msg);
+                        if let Ok(btn) = GetDlgItem(HWND(dash as *mut _), ID_D_MIC_TEST as i32) {
+                            let _ = EnableWindow(btn, true);
                         }
                     }
                 });
@@ -4856,6 +4932,9 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
                     }
                     3 => {
                         if let Some(idx) = dash_history_selected(hwnd) {
+                            if !confirm(hwnd, "Delete this dictation from History?") {
+                                return;
+                            }
                             config::remove_history_at(idx);
                             refresh_dash_history(hwnd);
                             dash_status(hwnd, "Deleted.");
@@ -4906,7 +4985,15 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
             ID_D_ADD => {
                 let a = GetDlgItem(hwnd, ID_D_EDIT_A as i32).map(|e| get_text(e, 1024)).unwrap_or_default();
                 let b = GetDlgItem(hwnd, ID_D_EDIT_B as i32).map(|e| get_text(e, 4096)).unwrap_or_default();
-                let (a, b) = (a.trim().to_string(), b.trim().to_string());
+                let (a, b) = (
+                    if page == 2 { a.trim().to_lowercase() } else { a.trim().to_string() },
+                    b.trim().to_string(),
+                );
+                let existed = dash_cfg()
+                    .map(|c| {
+                        if page == 2 { c.dictionary.contains_key(&a) } else { c.snippets.contains_key(&a) }
+                    })
+                    .unwrap_or(false);
                 if a.is_empty() || b.is_empty() {
                     dash_status(hwnd, "⚠ Fill both boxes first.");
                 } else {
@@ -4921,7 +5008,7 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
                         }
                     });
                     rebuild_dashboard(hwnd);
-                    dash_status(hwnd, &format!("✓ Saved “{a}” → “{b}”."));
+                    dash_status(hwnd, &format!("✓ {} “{a}” → “{b}”.", if existed { "Updated" } else { "Saved" }));
                 }
             }
             ID_D_DELETE => {
@@ -4969,6 +5056,19 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
             // Shortcuts page.
             x if (ID_D_PRESET_BASE..ID_D_PRESET_BASE + 6).contains(&x) => {
                 let preset = preset_name((x - ID_D_PRESET_BASE) as u8);
+                let cfg_now = dash_cfg();
+                if preset == "custom"
+                    && cfg_now.as_ref().map(|c| c.custom_shortcut_vks.is_empty()).unwrap_or(true)
+                {
+                    dash_status(hwnd, "⚠ Record a custom chord first (Change… above).");
+                    return;
+                }
+                if preset == "ctrl_fn"
+                    && cfg_now.as_ref().map(|c| c.fn_vk == 0).unwrap_or(true)
+                {
+                    dash_status(hwnd, "⚠ Fn not detected yet — run Test Fn key… first.");
+                    return;
+                }
                 with_cfg(|cfg| cfg.shortcut_preset = preset.to_string());
                 rebuild_dashboard(hwnd);
                 dash_status(hwnd, &format!("✓ Hold-to-talk: {}", preset_label(preset)));
@@ -4988,6 +5088,9 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
                 }
             }
             ID_D_RESET_KEYS => {
+                if !confirm(hwnd, "Reset all shortcuts to defaults?") {
+                    return;
+                }
                 with_cfg(|cfg| {
                     cfg.shortcut_preset = "ctrl_win".into();
                     cfg.custom_shortcut_vks.clear();
@@ -5047,7 +5150,12 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
                     Ok(path) => dash_status(hwnd, &format!("✓ Backed up to {}", path.display())),
                     Err(e) => dash_status(hwnd, &format!("Backup failed: {e}")),
                 },
-                2 => match config::restore_latest_backup() {
+                2 => {
+                    if !confirm(hwnd, "Restore the latest settings backup? Current settings are backed up first.") {
+                        return;
+                    }
+                    let _ = config::backup_settings();
+                    match config::restore_latest_backup() {
                     Ok(path) => {
                         let cfg = config::load();
                         if let Some(state) = STATE.lock().unwrap().as_mut() {
@@ -5058,7 +5166,8 @@ fn dash_command(hwnd: HWND, id: usize, notify: usize) {
                         dash_status(hwnd, &format!("✓ Restored {}", path.display()));
                     }
                     Err(e) => dash_status(hwnd, &format!("Restore failed: {e}")),
-                },
+                    }
+                }
                 3 => {
                     let path = config::base_dir().join("data").join("history-export.txt");
                     match config::export_history_txt(&path) {

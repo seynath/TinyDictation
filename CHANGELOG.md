@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.4.2 — dashboard polish
+
+- Per-monitor DPI awareness (no more blurry bitmap-stretched UI at
+  125/150%), cached fonts (no GDI leak on rebuild), fixed-size windows
+  with minimize, taller list rows, search placeholder.
+- Mic-test result no longer erased by the level meter; invalid
+  shortcut presets (Custom/Ctrl+Fn before setup) explain themselves
+  instead of silently killing dictation; Fn detection asks before
+  switching your shortcut.
+- Confirmations for History delete / shortcut reset / backup restore
+  (restore backs up current settings first); Enter adds a
+  correction/snippet; dashboard refreshes on Ready and after
+  dictation; first close explains the tray.
+
 ## 0.4.1 — UX smoothness pass
 
 - **Critical:** the 1 s watchdog dropped the swallowed Win key mid-hold
