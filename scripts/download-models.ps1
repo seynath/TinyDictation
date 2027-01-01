@@ -9,7 +9,10 @@ if (-not $Dest) { $Dest = Join-Path $root "models" }
 # The app also finds models in vendor\tinyasr\models; prefer that if it exists
 # and no explicit -Dest was given, so dev builds just work.
 $vendorModels = Join-Path $root "vendor\tinyasr\models"
-if (-not $PSBoundParameters.ContainsKey('Dest') -and (Test-Path $vendorModels)) { $Dest = $vendorModels }
+# Installer/portable packaging reads models from vendor\tinyasr\models,
+# so always land there when the vendor tree exists (CI sparse checkout
+# has no models dir yet — create it via the New-Item below).
+if (-not $PSBoundParameters.ContainsKey('Dest') -and (Test-Path (Join-Path $root "vendor\tinyasr"))) { $Dest = $vendorModels }
 New-Item -ItemType Directory -Force $Dest | Out-Null
 $files = @(
   @{ Name="gu-bn-pa-si-or-as.tzf.gz"; Sha256="5199fb8981ed019731d7baa1b078043607814b9c10ee76f0ef741a4583d9c83d" },
