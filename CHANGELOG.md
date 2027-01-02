@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1 — no terminal window on launch
+
+- Exe is now GUI-subsystem: launching the app (shortcut, tray, start-on-login, installer) no longer opens a terminal window.
+- CLI subcommands (`transcribe`, `ai-status`, `ai-polish`, `selftest`) attach to the calling terminal and print there as before.
+
 ## 0.5.0 — AI Meaning polish (opt-in)
 
 - New cleanup mode **AI Meaning ✨** (Home selector + tray): rule-based

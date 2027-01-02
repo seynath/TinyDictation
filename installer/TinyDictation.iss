@@ -1,8 +1,8 @@
 ; TinyDictation installer (Inno Setup 6)
 ; Per-user install, no admin. Build via installer\build-installer.ps1
-; or: ISCC.exe /DMyAppVersion=0.5.0 installer\TinyDictation.iss
+; or: ISCC.exe /DMyAppVersion=0.5.1 installer\TinyDictation.iss
 #ifndef MyAppVersion
-  #define MyAppVersion "0.5.0"
+  #define MyAppVersion "0.5.1"
 #endif
 #define MyAppName "TinyDictation"
 #define MyAppExeName "tinydictation.exe"

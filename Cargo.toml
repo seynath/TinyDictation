@@ -1,6 +1,6 @@
 [package]
 name = "tinydictation"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 description = "Lightweight fully-offline voice dictation for Windows (TinyASR). Hold Ctrl+Win, speak, text lands in the focused app."
 license = "Apache-2.0"

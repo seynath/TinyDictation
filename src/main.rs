@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! TinyDictation — lightweight fully-offline voice dictation (Windows v0.3).
 //! Hold Ctrl+Win, speak, release: text lands in the focused app.
 //! Double-tap = hands-free lock, Esc = cancel. See docs/MAGIC.md.
@@ -16,8 +17,53 @@ mod win_app;
 
 use std::io::Write;
 
+
+/// GUI-subsystem exe: no terminal on GUI launch. For CLI subcommands,
+/// attach to the calling terminal and point std handles at it so
+/// println!/eprintln! appear there.
+#[cfg(windows)]
+fn attach_parent_console() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+        fn CreateFileW(name: *const u16, access: u32, share: u32, sec: *mut core::ffi::c_void, creation: u32, flags: u32, template: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+        fn SetStdHandle(which: i32, handle: *mut core::ffi::c_void) -> i32;
+        fn GetStdHandle(which: i32) -> *mut core::ffi::c_void;
+    }
+    unsafe {
+        // If stdout is already a valid handle (redirected to file/pipe by
+        // the caller), leave it alone: attaching would steal the output.
+        let existing = GetStdHandle(-11);
+        if !existing.is_null() && existing as isize != -1 {
+            return;
+        }
+        // ATTACH_PARENT_PROCESS = -1
+        if AttachConsole(u32::MAX) == 0 {
+            return;
+        }
+        let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let out_name = wide("CONOUT$");
+        let in_name = wide("CONIN$");
+        // GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|WRITE, OPEN_EXISTING
+        let out = CreateFileW(out_name.as_ptr(), 0xC000_0000, 0x3, core::ptr::null_mut(), 3, 0, core::ptr::null_mut());
+        if !out.is_null() && out as isize != -1 {
+            SetStdHandle(-11, out); // STD_OUTPUT_HANDLE
+            SetStdHandle(-12, out); // STD_ERROR_HANDLE
+        }
+        let inp = CreateFileW(in_name.as_ptr(), 0x8000_0000, 0x3, core::ptr::null_mut(), 3, 0, core::ptr::null_mut());
+        if !inp.is_null() && inp as isize != -1 {
+            SetStdHandle(-10, inp); // STD_INPUT_HANDLE
+        }
+    }
+}
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 && matches!(args[1].as_str(), "selftest" | "ai-status" | "ai-polish" | "transcribe" | "--help" | "-h") {
+        attach_parent_console();
+    }
     if args.len() > 1 && args[1] == "selftest" {
         let cfg = config::load();
         for mode in [cleanup::Mode::Raw, cleanup::Mode::Clean, cleanup::Mode::Meaning, cleanup::Mode::AiMeaning] {

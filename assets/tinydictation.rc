@@ -19,12 +19,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Thenura"
             VALUE "FileDescription", "TinyDictation - offline Sinhala + English voice dictation"
-            VALUE "FileVersion", "0.5.0"
+            VALUE "FileVersion", "0.5.1"
             VALUE "InternalName", "tinydictation"
             VALUE "LegalCopyright", "Apache-2.0"
             VALUE "OriginalFilename", "tinydictation.exe"
             VALUE "ProductName", "TinyDictation"
-            VALUE "ProductVersion", "0.5.0"
+            VALUE "ProductVersion", "0.5.1"
         END
     END
     BLOCK "VarFileInfo"

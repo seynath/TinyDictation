@@ -13,8 +13,8 @@ powershell -ExecutionPolicy Bypass -File scripts\download-models.ps1
 cargo test --release
 cargo build --release
 # 3. Package (installer needs Inno Setup 6; see below)
-powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Version 0.5.0
-powershell -ExecutionPolicy Bypass -File installer\package-portable.ps1 -Version 0.5.0
+powershell -ExecutionPolicy Bypass -File installer\build-installer.ps1 -Version 0.5.1
+powershell -ExecutionPolicy Bypass -File installer\package-portable.ps1 -Version 0.5.1
 # outputs in dist\ : TinyDictation-<ver>-setup.exe, TinyDictation-<ver>-portable.zip
 ```
 Inno Setup: `winget install --id JRSoftware.InnoSetup -e`

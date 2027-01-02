@@ -4811,7 +4811,7 @@ fn build_ai_page(hwnd: HWND) {
 
 
 fn build_about_page(hwnd: HWND) {
-    dash_heading(hwnd, "TinyDictation 0.5.0", 272, 98, 752);
+    dash_heading(hwnd, "TinyDictation 0.5.1", 272, 98, 752);
     dash_label(
         hwnd,
         "Offline voice dictation for සිංහල + English. No account, no telemetry; audio is never stored. AI Meaning polish is opt-in (AI Polish page): local providers stay fully offline; cloud providers receive dictated text only, with your own API key.",
